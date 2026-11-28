@@ -24,14 +24,13 @@ import { findCheatArchiveRoot } from '../../utils/cheatArchive';
 import { MemoryRegion } from '../../shared/memoryRegions';
 import { JokerMakerProvider } from '../jokerMaker/jokerMakerProvider';
 import { CompatBrowserProvider } from '../compatBrowser/compatBrowserProvider';
-import { ArchiveCheat, SnapshotEntry } from '../../webview/disasm-panel/types';
+import { ArchiveCheat, LaunchSummary, LaunchSummaryFile, SnapshotEntry } from '../../webview/disasm-panel/types';
+import {
+    LAUNCH_SECTION, LAUNCH_PATH_SETTINGS, LaunchPathSetting, StorageDefaults,
+    buildLaunchArgs, launchOptionArgs, migrateLegacySelections, nvramBesideBios, openLaunchSettings, readLaunchConfig, updateLaunchSetting,
+} from '../../ps2debug/launchConfig';
 
-interface EmuSettings {
-    bios?: Array<{ name: string; path: string }>;
-    games?: Array<{ name: string; path: string }>;
-    emulators?: Array<{ type: string; path: string }>;
-}
-
+/** The old setup form's selections (codedesigner-settings.json), read once to migrate them. */
 interface UserPreferences {
     selectedEmulator?: string;
     selectedBios?: string;
@@ -173,7 +172,6 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     private emulatorProcessTerminal?: vscode.Terminal;
     /** Terminal hosting the CodeDesigner.AI MCP stdio server when launched from the panel. */
     private mcpServerTerminal?: vscode.Terminal;
-    private settings: EmuSettings = {};
     private workspaceRoot: string = '';
     private snapshots: SnapshotEntry[] = [];
     private extensionPath: string = '';
@@ -232,20 +230,16 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     public async isSelectedEmulatorRunning(): Promise<boolean> {
         return this.detectSelectedEmulatorProcessRunning(this.selectedEmulatorPath);
     }
-    /** Friendly display label for the selected emulator, derived from its settings entry. */
+    /** Friendly display label for the selected emulator: its file name. */
     public getSelectedEmulatorLabel(): string {
         const sel = this.selectedEmulatorPath;
         if (!sel) { return ''; }
-        const entry = (this.settings.emulators ?? []).find(e => e.path === sel);
-        if (entry?.type) { return entry.type; }
         return path.basename(sel, path.extname(sel));
     }
     /** Friendly display label for the selected BIOS. */
     public getSelectedBiosLabel(): string {
         const sel = this.selectedBiosPath;
         if (!sel) { return ''; }
-        const entry = (this.settings.bios ?? []).find(b => b.path === sel);
-        if (entry?.name) { return entry.name; }
         return path.basename(sel, path.extname(sel));
     }
     /**
@@ -258,7 +252,7 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         if (this.emulatorProcessTerminal || this.socketClient.isDirect()) {
             void this.stopPs2Emulator().then(() => this.postEmulatorProcessStatus());
         } else {
-            this.handleRunPs2Emulator(this.selectedEmulatorPath, this.selectedBiosPath, this.selectedGamePath);
+            this.handleRunPs2Emulator();
         }
     }
     /** Provides the standalone Controller panel used by the cheats tab. */
@@ -345,7 +339,16 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         // (label manager, snapshots, settings persistence) works even before
         // resolveWebviewView is called — e.g. when the socket auto-connects
         // at startup before the sidebar becomes visible.
-        this.loadEmuSettings();
+        this.findWorkspaceRoot();
+
+        // Run launches Ps2Emulator as the codedesigner.ps2Emulator.* settings say; the
+        // panel follows them as they change. The old form's selections move into them once.
+        void this.migrateLegacyPreferences().then(() => this.applyLaunchConfig());
+        context.subscriptions.push(
+            vscode.workspace.onDidChangeConfiguration(e => {
+                if (e.affectsConfiguration(LAUNCH_SECTION)) { void this.applyLaunchConfig(); }
+            })
+        );
 
         // Create the diagnostic collection for CDS compilation errors.
         // Adding it to context.subscriptions ensures it is disposed (and all
@@ -357,7 +360,7 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
             vscode.window.registerWebviewViewProvider('disasm.disasmPanel', this)
         );
 
-        // Reload settings whenever emu-settings.json is created or changed
+        // emu-settings.json marks the workspace root: find it again when it moves
         const watcher = vscode.workspace.createFileSystemWatcher('**/emu-settings.json');
         watcher.onDidCreate(() => this.reloadAndRefresh());
         watcher.onDidChange(() => this.reloadAndRefresh());
@@ -434,11 +437,8 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     resolveWebviewView(webviewView: vscode.WebviewView): void {
         this.webview = webviewView.webview;
 
-        // Load emu-settings.json (searches workspace folders then walks up from
-        // the extension directory, so this works even when no workspace is open).
-        this.loadEmuSettings();
-        // Restore saved dropdown selections from settings.json (written alongside emu-settings.json).
-        this.loadUserPreferences();
+        this.findWorkspaceRoot();
+        void this.applyLaunchConfig();
 
         // Setup webview options
         webviewView.webview.options = {
@@ -467,20 +467,22 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
                     this.postInitMessage();
                     break;
                 case 'connect':
-                    this.handleConnect(msg.emulatorPath, msg.biosPath, msg.gamePath);
+                    this.handleConnect();
                     break;
                 case 'startNetwork':
                     this.handleStartNetwork();
                     break;
                 case 'run':
-                    this.handleRunPs2Emulator(
-                        msg.emulatorPath ?? this.selectedEmulatorPath,
-                        msg.biosPath ?? this.selectedBiosPath,
-                        msg.gamePath ?? this.selectedGamePath
-                    );
+                    this.handleRunPs2Emulator();
                     break;
                 case 'killEmulatorProcess':
-                    await this.handleKillEmulatorProcess(msg.emulatorPath ?? this.selectedEmulatorPath);
+                    await this.handleKillEmulatorProcess();
+                    break;
+                case 'openLaunchSettings':
+                    await openLaunchSettings();
+                    break;
+                case 'browseLaunchPath':
+                    await this.handleBrowseLaunchPath(msg.key as LaunchPathSetting);
                     break;
                 case 'snapshot':
                     await this.handleSnapshot();
@@ -511,20 +513,6 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
                     break;
                 case 'togglePause':
                     await this.handleTogglePause();
-                    break;
-                // Dropdown change notifications — save current selections
-                case 'emulatorChanged':
-                    this.selectedEmulatorPath = msg.emulatorPath ?? '';
-                    this.saveUserPreferences();
-                    break;
-                case 'biosChanged':
-                    this.selectedBiosPath = msg.biosPath ?? '';
-                    this.saveUserPreferences();
-                    break;
-                case 'gameChanged':
-                    await this.handleGameChanged(msg.gamePath ?? '');
-                    this.saveUserPreferences();
-                    this._cheatListProvider.refresh();
                     break;
                 case 'applyCheats':
                     await this.handleApplyCheats(msg.cheatText ?? '');
@@ -586,15 +574,6 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
                     break;
                 case 'browseOutputDirectory':
                     await this.handleBrowseOutputDirectory();
-                    break;
-                case 'browseGame':
-                    await this.handleBrowseGame();
-                    break;
-                case 'browseBios':
-                    await this.handleBrowseBios();
-                    break;
-                case 'browseEmulator':
-                    await this.handleBrowseEmulator();
                     break;
                 // ── MCP Memory Manager ────────────────────────────────────
                 case 'mcpMemoryList':
@@ -837,91 +816,34 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         return results;
     }
 
-    private loadEmuSettings(): void {
-        let settingsFound = false;
-
-        // 1. Try every open workspace folder
-        for (const folder of vscode.workspace.workspaceFolders ?? []) {
-            if (this.tryLoadSettingsFrom(path.join(folder.uri.fsPath, 'emu-settings.json'))) {
-                settingsFound = true;
-                break;
-            }
-        }
-
-        // 2. Walk up from the extension install directory (handles the case where
-        //    the developer opens client/vscode directly and the repo root is
-        //    a few levels above).
-        if (!settingsFound && this.extensionPath) {
+    /**
+     * The workspace root (snapshots, labels, the old settings files): the folder with
+     * emu-settings.json, searched in the workspace folders and then up from the
+     * extension; else the first workspace folder, else the extension itself.
+     */
+    private findWorkspaceRoot(): void {
+        const candidates = (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath);
+        if (this.extensionPath) {
             let dir = this.extensionPath;
             for (let i = 0; i < DisasmPanelProvider.MAX_PARENT_SEARCH_DEPTH; i++) {
-                if (this.tryLoadSettingsFrom(path.join(dir, 'emu-settings.json'))) {
-                    break;
-                }
+                candidates.push(dir);
                 const parent = path.dirname(dir);
                 if (parent === dir) { break; }   // reached filesystem root
                 dir = parent;
             }
         }
-
-        // 2b. If no settings file was found anywhere, still set workspaceRoot so
-        //     that features depending on it (label manager, snapshot loading, save
-        //     preferences) can function.  The settings file will be created here
-        //     once the user saves settings.  Prefer the first open workspace folder;
-        //     fall back to the extension install directory.
-        if (!this.workspaceRoot) {
-            const firstFolder = vscode.workspace.workspaceFolders?.[0];
-            if (firstFolder) {
-                this.workspaceRoot = firstFolder.uri.fsPath;
-            } else if (this.extensionPath) {
-                this.workspaceRoot = this.extensionPath;
-            }
-        }
-
-        // 3. The emulators list: Ps2Emulator builds (ps2.exe) the user added. PCSX2 and the
-        //    built-in emulator are gone, so their entries are dropped. The Bridge is
-        //    resolved from the install directory, never from this list.
-        this.settings.emulators = (this.settings.emulators ?? []).filter(e =>
-            !/pcsx2|codedesigner\.ps2\.emulator/i.test(`${e.type} ${e.path}`));
-
-        // Dedup games by path (case-insensitive). Keeps the first occurrence —
-        // legacy settings files sometimes accumulate duplicate entries after a
-        // Windows drive letter changes case between sessions.
-        if (this.settings.games?.length) {
-            const seenPaths = new Set<string>();
-            const deduped: typeof this.settings.games = [];
-            for (const g of this.settings.games) {
-                const key = (g.path ?? '').toLowerCase();
-                if (!key || seenPaths.has(key)) { continue; }
-                seenPaths.add(key);
-                deduped.push(g);
-            }
-            this.settings.games = deduped;
-        }
-    }
-
-    /** Attempt to load settings from a specific file path. Returns true on success. */
-    private tryLoadSettingsFrom(settingsPath: string): boolean {
-        try {
-            const raw = fs.readFileSync(settingsPath, 'utf-8');
-            this.settings = JSON.parse(raw) as EmuSettings;
-            // Keep workspaceRoot in sync with wherever the file was found
-            this.workspaceRoot = path.dirname(settingsPath);
-            return true;
-        } catch (err: any) {
-            // ENOENT (file not found) is expected during the directory walk; only
-            // log unexpected errors (e.g. parse failure, permission denied).
-            if (err?.code !== 'ENOENT') {
-                getOutputChannel().debug(`Could not read ${settingsPath}: ${err?.message ?? err}`);
-            }
-            return false;
+        const found = candidates.find(dir => fs.existsSync(path.join(dir, 'emu-settings.json')));
+        if (found) {
+            this.workspaceRoot = found;
+        } else if (!this.workspaceRoot) {
+            this.workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? this.extensionPath ?? '';
         }
     }
 
     /** Reload settings and update the Angular component via postMessage. */
     private reloadAndRefresh(): void {
-        this.loadEmuSettings();
-        this.loadUserPreferences();
-        this.postInitMessage();
+        this.findWorkspaceRoot();
+        void this.applyLaunchConfig();
     }
 
     /** Returns the path to codedesigner-settings.json in the workspace root directory. */
@@ -929,21 +851,21 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         return this.workspaceRoot ? path.join(this.workspaceRoot, 'codedesigner-settings.json') : '';
     }
 
-    /** Load saved dropdown selections from codedesigner-settings.json in the workspace root. */
-    private loadUserPreferences(): void {
+    /**
+     * The old setup form kept its emulator, BIOS and game selections in
+     * codedesigner-settings.json; they move into the launch settings once.
+     */
+    private async migrateLegacyPreferences(): Promise<void> {
         const settingsPath = this.settingsJsonPath;
         if (!settingsPath) { return; }
         try {
-            const raw = fs.readFileSync(settingsPath, 'utf-8');
-            const prefs = JSON.parse(raw) as UserPreferences;
-            this.selectedEmulatorPath = prefs.selectedEmulator ?? '';
-            this.selectedBiosPath     = prefs.selectedBios     ?? '';
-            this.selectedGamePath     = prefs.selectedGame     ?? '';
-            this.selectedGameName = this.selectedGamePath
-                ? path.basename(this.selectedGamePath, path.extname(this.selectedGamePath))
-                : '';
-            this.loadSnapshotsForGame(this.selectedGameName);
-            this.loadGameLabels(this.selectedGameName);
+            const prefs = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as UserPreferences;
+            const migrated = await migrateLegacySelections({
+                emulator: prefs.selectedEmulator, bios: prefs.selectedBios, game: prefs.selectedGame,
+            });
+            if (migrated) {
+                getOutputChannel().info(`Moved the emulator, BIOS and game selections from ${settingsPath} into the ${LAUNCH_SECTION}.* settings.`);
+            }
         } catch (err: any) {
             if (err?.code !== 'ENOENT') {
                 getOutputChannel().debug(`Could not read ${settingsPath}: ${err?.message ?? err}`);
@@ -952,221 +874,55 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     }
 
     /**
-     * Persist the current emulator settings (games list, BIOS list, emulators list).
-     *
-     * Strategy:
-     *  - Connected  → write to the DB only (DB is the authoritative store).
-     *  - Disconnected → write to emu-settings.json as a local fallback.
+     * Applies the launch settings (codedesigner.ps2Emulator.*): the emulator, BIOS and game
+     * the panel shows, and the game snapshots and labels are kept for, follow them.
      */
-    private async saveEmuSettings(): Promise<void> {
-        if (this.socketClient.isConnected()) {
-            // DB is authoritative — persist there only.
-            try {
-                await this.socketClient.setSetting('emu.games',     JSON.stringify(this.settings.games     ?? []));
-                await this.socketClient.setSetting('emu.bios',      JSON.stringify(this.settings.bios      ?? []));
-                await this.socketClient.setSetting('emu.emulators', JSON.stringify(this.settings.emulators ?? []));
-            } catch (err: any) {
-                getOutputChannel().debug(`Could not persist emu-settings to DB: ${err?.message ?? err}`);
-            }
-        } else {
-            // Offline fallback — write to the JSON file only.
-            if (!this.workspaceRoot) { return; }
-            const settingsPath = path.join(this.workspaceRoot, 'emu-settings.json');
-            const toSave = {
-                bios:      this.settings.bios,
-                games:     this.settings.games,
-                emulators: this.settings.emulators,
-            };
-            try {
-                await fs.promises.writeFile(settingsPath, JSON.stringify(toSave, null, 2), 'utf-8');
-            } catch (err: any) {
-                getOutputChannel().debug(`Could not save ${settingsPath}: ${err?.message ?? err}`);
-            }
+    private async applyLaunchConfig(): Promise<void> {
+        const config = readLaunchConfig();
+        this.selectedEmulatorPath = config.path;
+        this.selectedBiosPath = config.bios;
+        if (config.disc !== this.selectedGamePath) {
+            await this.handleGameChanged(config.disc);
+            this._cheatListProvider.refresh();
         }
+        this.postInitMessage();
     }
 
     /**
-     * Persist the currently selected emulator, bios, and game paths.
-     *
-     * Strategy (mirrors saveEmuSettings):
-     *  - Connected  → write to DB only.
-     *  - Disconnected → write to codedesigner-settings.json as a local fallback.
+     * What the Connection section shows of the launch settings: each file setting (set,
+     * found on disk) and the options Run passes after them, or why it cannot run.
      */
-    private async saveUserPreferences(): Promise<void> {
-        const prefs: UserPreferences = {
-            selectedEmulator: this.selectedEmulatorPath,
-            selectedBios:     this.selectedBiosPath,
-            selectedGame:     this.selectedGamePath,
+    private launchSummary(): LaunchSummary {
+        const config = readLaunchConfig();
+        // Unset, the NVRAM is the .nvm beside the BIOS: show the one Run will use.
+        if (!config.nvram) { config.nvram = nvramBesideBios(config.bios ? this.resolvePath(config.bios) : '') ?? ''; }
+        const file = (key: LaunchPathSetting): LaunchSummaryFile => {
+            const value = config[key];
+            const resolved = value ? this.resolvePath(value) : '';
+            return { key, value, exists: !!resolved && fs.existsSync(resolved) };
         };
-
-        if (this.socketClient.isConnected()) {
-            // DB is authoritative — persist there only.
-            try {
-                await this.socketClient.setSetting('ui.selectedEmulator', this.selectedEmulatorPath);
-                await this.socketClient.setSetting('ui.selectedBios',     this.selectedBiosPath);
-                await this.socketClient.setSetting('ui.selectedGame',     this.selectedGamePath);
-            } catch (err: any) {
-                getOutputChannel().debug(`Could not persist preferences to DB: ${err?.message ?? err}`);
-            }
-        } else {
-            // Offline fallback — write to the JSON file only.  Preserve any
-            // unknown fields (e.g. `version`) the user / packager added so a
-            // round-trip through this provider does not silently drop them.
-            const settingsPath = this.settingsJsonPath;
-            if (!settingsPath) { return; }
-            let existing: Record<string, unknown> = {};
-            try {
-                const raw = await fs.promises.readFile(settingsPath, 'utf-8');
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') { existing = parsed; }
-            } catch { /* file may not exist yet — that's fine */ }
-            const merged = { ...existing, ...prefs };
-            try {
-                await fs.promises.writeFile(settingsPath, JSON.stringify(merged, null, 2), 'utf-8');
-            } catch (err: any) {
-                getOutputChannel().debug(`Could not save ${settingsPath}: ${err?.message ?? err}`);
-            }
-        }
-    }
-
-    /**
-     * Pull user preferences and emulator settings from the server-side DB after connect.
-     * DB values take priority over any local JSON file values because they represent the
-     * most recently saved state.
-     */
-    private async loadUserPreferencesFromDb(): Promise<void> {
-        try {
-            const settings = await this.socketClient.getAllSettings();
-            const emulator = settings['ui.selectedEmulator'];
-            const bios     = settings['ui.selectedBios'];
-            const game     = settings['ui.selectedGame'];
-
-            let changed = false;
-            if (emulator != null && emulator !== this.selectedEmulatorPath) {
-                this.selectedEmulatorPath = emulator;
-                changed = true;
-            }
-            if (bios != null && bios !== this.selectedBiosPath) {
-                this.selectedBiosPath = bios;
-                changed = true;
-            }
-            if (game && game !== this.selectedGamePath) {
-                this.selectedGamePath = game;
-                this.selectedGameName = game
-                    ? path.basename(game, path.extname(game))
-                    : '';
-                this.loadSnapshotsForGame(this.selectedGameName);
-                this.loadGameLabels(this.selectedGameName);
-                changed = true;
-            }
-
-            // Merge game list from DB if present.
-            const rawGames = settings['emu.games'];
-            if (rawGames) {
-                try {
-                    const parsed: Array<{ name: string; path: string }> = JSON.parse(rawGames);
-                    // Dedup by path (case-insensitive) — see loadEmuSettings for context.
-                    const seen = new Set<string>();
-                    this.settings.games = parsed.filter(g => {
-                        const key = (g.path ?? '').toLowerCase();
-                        if (!key || seen.has(key)) { return false; }
-                        seen.add(key);
-                        return true;
-                    });
-                    changed = true;
-                } catch { /* ignore */ }
-            }
-
-            // Merge BIOS list from DB if present.
-            const rawBios = settings['emu.bios'];
-            if (rawBios) {
-                try { this.settings.bios = JSON.parse(rawBios); changed = true; } catch { /* ignore */ }
-            }
-
-            // Merge emulator list from DB if present, adding any DB entries not
-            // already in the auto-detected list.
-            const rawEmulators = settings['emu.emulators'];
-            if (rawEmulators) {
-                try {
-                    const dbEmulators: Array<{ type: string; path: string }> = JSON.parse(rawEmulators);
-                    const existing = this.settings.emulators ?? [];
-                    const merged = [...existing];
-                    for (const e of dbEmulators) {
-                        if (!merged.some(x => x.path === e.path)) {
-                            merged.push(e);
-                        }
-                    }
-                    if (merged.length !== existing.length) {
-                        this.settings.emulators = merged;
-                        changed = true;
-                    }
-                } catch { /* ignore */ }
-            }
-
-            if (changed) {
-                this.postInitMessage();
-
-                // Write the authoritative DB data back to the local JSON file so
-                // it stays in sync and offline sessions load the correct settings.
-                if (this.workspaceRoot) {
-                    const emuSettingsPath = path.join(this.workspaceRoot, 'emu-settings.json');
-                    const toSave = {
-                        bios:      this.settings.bios,
-                        games:     this.settings.games,
-                        emulators: this.settings.emulators,
-                    };
-                    try {
-                        await fs.promises.writeFile(
-                            emuSettingsPath,
-                            JSON.stringify(toSave, null, 2),
-                            'utf-8'
-                        );
-                    } catch (err: any) {
-                        getOutputChannel().debug(`Could not sync emu-settings.json from DB: ${err?.message ?? err}`);
-                    }
-                }
-
-                const prefsPath = this.settingsJsonPath;
-                if (prefsPath) {
-                    const prefs: UserPreferences = {
-                        selectedEmulator: this.selectedEmulatorPath,
-                        selectedBios:     this.selectedBiosPath,
-                        selectedGame:     this.selectedGamePath,
-                    };
-                    let existing: Record<string, unknown> = {};
-                    try {
-                        const raw = await fs.promises.readFile(prefsPath, 'utf-8');
-                        const parsed = JSON.parse(raw);
-                        if (parsed && typeof parsed === 'object') { existing = parsed; }
-                    } catch { /* may not exist yet */ }
-                    const merged = { ...existing, ...prefs };
-                    try {
-                        await fs.promises.writeFile(prefsPath, JSON.stringify(merged, null, 2), 'utf-8');
-                    } catch (err: any) {
-                        getOutputChannel().debug(`Could not sync codedesigner-settings.json from DB: ${err?.message ?? err}`);
-                    }
-                }
-            }
-        } catch (err: any) {
-            getOutputChannel().debug(`Could not load preferences from DB: ${err?.message ?? err}`);
-        }
+        const problem = !config.path ? 'Set Ps2Emulator (ps2.exe).'
+            : !config.bios && !config.elf ? 'Set a BIOS, or an ELF to run.'
+            : '';
+        const options = [
+            ...(config.memcard ? ['--memcard', config.memcard] : []),
+            ...launchOptionArgs(config),
+        ].join(' ');
+        return {
+            files: [file('path'), file('bios'), file('nvram'), file('disc'), file('elf')],
+            options,
+            problem,
+        };
     }
 
     private postInitMessage(): void {
         if (!this.webview) { return; }
-        // User-selected emulator entries appear in the selector; Bridge is auto-detected.
-        const emulators = (this.settings.emulators ?? []).map(e => ({ label: e.type, value: e.path }));
-        // BIOS options come from user configuration only (BIOS files must be provided by the user).
-        const biosOptions = (this.settings.bios ?? []).map(b => ({ label: b.name, value: b.path }));
-        const gameOptions = (this.settings.games ?? []).map(g => ({ label: g.name, value: g.path }));
         const iconUri = this.webview.asWebviewUri(
             vscode.Uri.joinPath(this._extensionUri, 'dist', 'resources', 'codedesigner-icon.png'),
         ).toString();
         this.webview.postMessage({
             command: 'init',
-            emulators,
-            biosOptions,
-            gameOptions,
+            launch: this.launchSummary(),
             iconUri,
             snapshots: this.snapshots,
             selectedGameName: this.selectedGameName,
@@ -1294,13 +1050,8 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         return DisasmPanelProvider.findBridgeExe();
     }
 
-    private handleConnect(emulatorPath: string, biosPath: string, gamePath: string): void {
+    private handleConnect(): void {
         const out = getOutputChannel();
-
-        // Save current selections for use by Restart
-        this.selectedEmulatorPath = emulatorPath;
-        this.selectedBiosPath = biosPath;
-        this.selectedGamePath = gamePath;
 
         // Toggle: if connected and/or launched from this panel, disconnect and close process.
         if (this.socketClient.isConnected() || this.emulatorTerminal) {
@@ -1315,45 +1066,44 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         }
 
         out.show(true);
-        this.launchControlServerAndConnect(emulatorPath);
+        this.launchControlServerAndConnect(this.selectedEmulatorPath);
     }
 
     /**
-     * Run: start the workspace service (the Bridge) if it is not up, launch Ps2Emulator with the
-     * selected BIOS and disc (or an ELF) and its debug server, then connect to it directly.
+     * Run: start the workspace service (the Bridge) if it is not up, launch Ps2Emulator as the
+     * `codedesigner.ps2Emulator.*` settings say (BIOS and disc, or an ELF, and every other
+     * option), then connect to its debug server directly. `elfOverride` runs that ELF instead
+     * (Open in Ps2Emulator), keeping the rest of the settings.
      */
-    private handleRunPs2Emulator(emulatorPath: string, biosPath: string, gamePath: string, elfPath?: string): void {
+    private handleRunPs2Emulator(elfOverride?: string): void {
         const out = getOutputChannel();
-        this.selectedEmulatorPath = emulatorPath;
-        this.selectedBiosPath = biosPath;
-        this.selectedGamePath = gamePath;
         out.show(true);
         void (async () => {
             try {
-                const exe = emulatorPath ? this.resolvePath(emulatorPath) : '';
+                const config = readLaunchConfig();
+                if (elfOverride) { config.elf = elfOverride; config.disc = ''; }
+                const exe = config.path ? this.resolvePath(config.path) : '';
                 if (!exe || !fs.existsSync(exe)) {
-                    throw new Error('Select Ps2Emulator (ps2.exe) as the emulator first.');
+                    throw new Error(exe
+                        ? `Ps2Emulator not found: ${exe} (setting codedesigner.ps2Emulator.path).`
+                        : 'Set Ps2Emulator (ps2.exe) in the settings first: codedesigner.ps2Emulator.path.');
                 }
-                const bios = biosPath ? this.resolvePath(biosPath) : '';
-                if (!elfPath && !bios) {
-                    throw new Error('Select a BIOS first.');
-                }
+                const resolve = (p: string) => p ? this.resolvePath(p) : '';
+                config.bios = resolve(config.bios);
+                config.disc = resolve(config.disc);
+                config.elf = resolve(config.elf);
+                config.memcard = resolve(config.memcard);
+                config.nvram = resolve(config.nvram);
+                const args = buildLaunchArgs(config, this.ps2EmulatorStorageDefaults(config.bios));
+
                 if (!this.socketClient.isConnected() && !this.emulatorTerminal) {
-                    this.launchControlServerAndConnect(emulatorPath);
+                    this.launchControlServerAndConnect(exe);
                 }
                 await this.stopPs2Emulator();
 
-                const address = vscode.workspace.getConfiguration('codedesigner')
-                    .get<string>('ps2Emulator.debugServer', '127.0.0.1:28100');
+                const address = config.debugServer;
                 const [host, portText] = address.includes(':') ? address.split(':') : ['127.0.0.1', address];
                 const port = parseInt(portText, 10);
-                const args = elfPath ? ['elf', elfPath] : ['bios', bios];
-                if (elfPath && bios) { args.push('--bios', bios); }
-                if (!elfPath && gamePath) { args.push('--disc', this.resolvePath(gamePath)); }
-                args.push(...this.ps2EmulatorStorageArgs(bios), '--debug-server', address, '--window');
-                if (vscode.workspace.getConfiguration('codedesigner').get<boolean>('ps2Emulator.network', false)) {
-                    args.push('--network');
-                }
                 out.info(`Starting Ps2Emulator: ${exe} ${args.join(' ')}`);
                 this.emulatorProcessTerminal = vscode.window.createTerminal({ name: 'Ps2Emulator', shellPath: exe, shellArgs: args });
 
@@ -1382,21 +1132,20 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     }
 
     /**
-     * Ps2Emulator's NVRAM and memory card, kept in the extension's storage: the NVRAM starts as a
-     * copy of the .NVM beside the BIOS (so the BIOS settings are there), and both are saved on exit.
+     * Ps2Emulator's NVRAM and memory card when the settings leave them empty: the NVRAM is the
+     * BIOS's own .nvm beside it (its settings, saved back on exit), else one created in the
+     * extension's storage; the memory card is kept in the extension's storage.
      */
-    private ps2EmulatorStorageArgs(bios: string): string[] {
-        if (!this._globalStoragePath) { return []; }
+    private ps2EmulatorStorageDefaults(bios: string): StorageDefaults {
+        const defaults: StorageDefaults = { nvram: nvramBesideBios(bios) };
+        if (!this._globalStoragePath) { return defaults; }
         const dir = path.join(this._globalStoragePath, 'ps2emulator');
         fs.mkdirSync(dir, { recursive: true });
-        const args = ['--memcard', path.join(dir, 'card1.ps2')];
-        if (bios) {
-            const nvram = path.join(dir, `${path.basename(bios, path.extname(bios))}.nvm`);
-            const beside = [bios.replace(/\.[^.\\/]+$/, '.NVM'), bios.replace(/\.[^.\\/]+$/, '.nvm')].find(f => fs.existsSync(f));
-            if (!fs.existsSync(nvram) && beside) { fs.copyFileSync(beside, nvram); }
-            args.push('--nvram', nvram);
+        defaults.memcard = path.join(dir, 'card1.ps2');
+        if (bios && !defaults.nvram) {
+            defaults.nvram = path.join(dir, `${path.basename(bios, path.extname(bios))}.nvm`);
         }
-        return args;
+        return defaults;
     }
 
     /** Closes the Ps2Emulator this panel launched, and its direct connection. */
@@ -1706,7 +1455,7 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     private async handleRestart(): Promise<void> {
         this.editorProvider.resetLivePanels();
         await this.stopPs2Emulator();
-        this.handleRunPs2Emulator(this.selectedEmulatorPath, this.selectedBiosPath, this.selectedGamePath);
+        this.handleRunPs2Emulator();
     }
 
     /**
@@ -3120,103 +2869,26 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     }
 
     /**
-     * Open a VS Code file-picker dialog so the user can select a disc image directly.
-     * Accepts plain ISO/BIN images and ZIP archives containing a disc image.
-     * Adds the chosen path to emu-settings.json if not already listed, then posts
-     * 'browseGameResult' with the updated gameOptions list back to the webview.
+     * Picks a file for one of the launch settings (Ps2Emulator, BIOS, disc, ELF) and writes it
+     * into `codedesigner.ps2Emulator.<key>`; the settings listener applies it.
      */
-    private async handleBrowseGame(): Promise<void> {
+    private async handleBrowseLaunchPath(key: LaunchPathSetting): Promise<void> {
+        const picker = LAUNCH_PATH_SETTINGS[key];
+        if (!picker) { return; }
         const uris = await vscode.window.showOpenDialog({
             canSelectFiles:   true,
             canSelectFolders: false,
             canSelectMany:    false,
-            filters: {
-                'Disc Images': ['iso', 'bin', 'img'],
-                'ZIP Archives': ['zip'],
-                'All Files':    ['*'],
-            },
-            title: 'Select PS2 Disc Image',
+            filters:          picker.filters,
+            title:            picker.title,
         });
         if (uris && uris.length > 0) {
-            const filePath = uris[0].fsPath;
-            if (!this.settings.games) { this.settings.games = []; }
-            const filePathLower = filePath.toLowerCase();
-            if (!this.settings.games.some(g => g.path.toLowerCase() === filePathLower)) {
-                const gameName = path.basename(filePath, path.extname(filePath));
-                this.settings.games.push({ name: gameName, path: filePath });
-                await this.saveEmuSettings();
+            const file = uris[0].fsPath;
+            // A BIOS brings its own NVRAM: the .nvm beside it, or the default when it has none.
+            if (key === 'bios') {
+                await updateLaunchSetting('nvram', nvramBesideBios(file) ?? undefined);
             }
-            const gameOptions = this.settings.games.map(g => ({ label: g.name, value: g.path }));
-            this.webview?.postMessage({
-                command:     'browseGameResult',
-                filePath,
-                gameOptions,
-            });
-        }
-    }
-
-    /**
-     * Open a VS Code file-picker dialog so the user can select a BIOS image directly.
-     * Adds the chosen path to emu-settings.json if not already listed, then posts
-     * 'browseBiosResult' with the updated biosOptions list back to the webview.
-     */
-    private async handleBrowseBios(): Promise<void> {
-        const uris = await vscode.window.showOpenDialog({
-            canSelectFiles:   true,
-            canSelectFolders: false,
-            canSelectMany:    false,
-            filters: {
-                'BIOS Images': ['bin', 'rom'],
-                'All Files':   ['*'],
-            },
-            title: 'Select PS2 BIOS File',
-        });
-        if (uris && uris.length > 0) {
-            const filePath = uris[0].fsPath;
-            if (!this.settings.bios) { this.settings.bios = []; }
-            if (!this.settings.bios.some(b => b.path === filePath)) {
-                const name = path.basename(filePath, path.extname(filePath));
-                this.settings.bios.push({ name, path: filePath });
-                await this.saveEmuSettings();
-            }
-            const biosOptions = this.settings.bios.map(b => ({ label: b.name, value: b.path }));
-            this.webview?.postMessage({
-                command:     'browseBiosResult',
-                filePath,
-                biosOptions,
-            });
-        }
-    }
-
-    /**
-     * Open a VS Code file-picker dialog so the user can select an emulator executable.
-     * Adds the chosen path to emu-settings.json if not already listed, then posts
-     * 'browseEmulatorResult' with the updated emulators list back to the webview.
-     */
-    private async handleBrowseEmulator(): Promise<void> {
-        const uris = await vscode.window.showOpenDialog({
-            canSelectFiles:   true,
-            canSelectFolders: false,
-            canSelectMany:    false,
-            filters: {
-                'All Files': ['*'],
-            },
-            title: 'Select PS2 Emulator Executable',
-        });
-        if (uris && uris.length > 0) {
-            const filePath = uris[0].fsPath;
-            if (!this.settings.emulators) { this.settings.emulators = []; }
-            if (!this.settings.emulators.some(e => e.path === filePath)) {
-                const emulatorName = path.basename(filePath, path.extname(filePath));
-                this.settings.emulators.push({ type: emulatorName, path: filePath });
-                await this.saveEmuSettings();
-            }
-            const emulators = this.settings.emulators.map(e => ({ label: e.type, value: e.path }));
-            this.webview?.postMessage({
-                command:   'browseEmulatorResult',
-                filePath,
-                emulators,
-            });
+            await updateLaunchSetting(key, file);
         }
     }
 
@@ -3239,7 +2911,6 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
         this._scheduleValidateCds(50);
 
         // Pull authoritative user preferences from the DB and refresh the UI.
-        await this.loadUserPreferencesFromDb();
     }
 
     /**
@@ -3525,15 +3196,13 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
     }
 
     /** Explicit user action: close Ps2Emulator and refresh the process status. */
-    private async handleKillEmulatorProcess(emulatorPath: string): Promise<void> {
-        const selected = (emulatorPath ?? this.selectedEmulatorPath ?? '').trim();
-        if (selected) { this.selectedEmulatorPath = selected; }
+    private async handleKillEmulatorProcess(): Promise<void> {
         const running = await this.detectSelectedEmulatorProcessRunning();
         await this.stopPs2Emulator();
         if (!running) {
             vscode.window.showInformationMessage('Ps2Emulator is not running.');
         }
-        await this.postEmulatorProcessStatus(selected);
+        await this.postEmulatorProcessStatus();
     }
 
     /** Maps an agent name (by keyword) to a bundled Mortal Kombat profile picture. */
@@ -3742,7 +3411,7 @@ export class DisasmPanelProvider implements vscode.WebviewViewProvider {
      */
     public async openFileMode(filePath: string): Promise<void> {
         if (/\.elf$/i.test(filePath)) {
-            this.handleRunPs2Emulator(this.selectedEmulatorPath, this.selectedBiosPath, '', filePath);
+            this.handleRunPs2Emulator(filePath);
             return;
         }
         if (!this.socketClient.isDirect()) {

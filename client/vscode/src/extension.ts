@@ -17,6 +17,7 @@ import { WelcomeProvider, WelcomeDataDelegate } from './providers/welcome/welcom
 import { SocketClient } from './socketClient';
 import { Ps2DebugClient, DEFAULT_PS2DEBUG_ADDRESS } from './ps2debug/ps2DebugClient';
 import type { DirectChain } from './ps2debug/directEmulator';
+import { openLaunchSettings } from './ps2debug/launchConfig';
 import { registerWebviewDevReload } from './utils/devReload';
 
 let socketClient: SocketClient | null = null;
@@ -124,6 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
 			'codedesigner.toggleEmulatorConnection',
 			() => disasmPanelProvider.toggleConnectionFromCommand(),
 		),
+		vscode.commands.registerCommand('codedesigner.openPs2EmulatorSettings', () => openLaunchSettings()),
 	);
 
 	// Register custom editor for PS2 binary files (.elf, .bin, .raw).

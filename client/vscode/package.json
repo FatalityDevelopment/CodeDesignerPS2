@@ -19,15 +19,112 @@
     "configuration": {
       "title": "CodeDesigner",
       "properties": {
+        "codedesigner.ps2Emulator.path": {
+          "type": "string",
+          "default": "",
+          "order": 0,
+          "markdownDescription": "Ps2Emulator executable (`ps2.exe`) that **Run** launches."
+        },
+        "codedesigner.ps2Emulator.bios": {
+          "type": "string",
+          "default": "",
+          "order": 1,
+          "markdownDescription": "PS2 BIOS image: **Run** starts `ps2 bios <this>`, or passes it as `--bios` when an ELF is set. Its `.NVM` beside it seeds the NVRAM."
+        },
+        "codedesigner.ps2Emulator.disc": {
+          "type": "string",
+          "default": "",
+          "order": 2,
+          "markdownDescription": "Disc image inserted into the drive (`--disc`). Also the game snapshots, labels and cheats are kept for."
+        },
+        "codedesigner.ps2Emulator.elf": {
+          "type": "string",
+          "default": "",
+          "order": 3,
+          "markdownDescription": "Run this ELF (`ps2 elf <this>`) instead of booting the BIOS. Leave empty to boot the BIOS."
+        },
+        "codedesigner.ps2Emulator.memcard": {
+          "type": "string",
+          "default": "",
+          "order": 4,
+          "markdownDescription": "Memory card image for slot 1 (`--memcard`), created blank if missing. Empty: one kept in the extension's storage."
+        },
+        "codedesigner.ps2Emulator.nvram": {
+          "type": "string",
+          "default": "",
+          "order": 5,
+          "markdownDescription": "MechaCon NVRAM (`--nvram`, the BIOS settings, saved back on exit). Picking a BIOS in the panel sets it to the `.nvm` beside that BIOS. Empty: the `.nvm` beside the BIOS, else one created with defaults in the extension's storage."
+        },
         "codedesigner.ps2Emulator.debugServer": {
           "type": "string",
           "default": "127.0.0.1:28100",
+          "order": 6,
           "markdownDescription": "Address (`host:port`) of Ps2Emulator's debug server. **Run** starts Ps2Emulator with it (`--debug-server`); **Connect to Ps2Emulator** attaches to one started by hand."
         },
         "codedesigner.ps2Emulator.network": {
           "type": "boolean",
           "default": false,
+          "order": 7,
           "markdownDescription": "Start Ps2Emulator with its network adapter (`--network`): a user-mode NAT gives the PS2 DHCP, DNS and the internet through host sockets."
+        },
+        "codedesigner.ps2Emulator.window": {
+          "type": "boolean",
+          "default": true,
+          "order": 8,
+          "markdownDescription": "Show Ps2Emulator's display in its own window (`--window`). Off runs headless; the game view in VS Code still works."
+        },
+        "codedesigner.ps2Emulator.renderer": {
+          "type": "string",
+          "enum": ["default", "gpu", "cpu"],
+          "enumDescriptions": ["The emulator's choice (the GPU, falling back to the CPU)", "Vulkan compute (`--renderer gpu`)", "The software rasterizer (`--renderer cpu`)"],
+          "default": "default",
+          "order": 9,
+          "markdownDescription": "GS renderer (`--renderer`)."
+        },
+        "codedesigner.ps2Emulator.interpreter": {
+          "type": "boolean",
+          "default": false,
+          "order": 10,
+          "markdownDescription": "Interpret every EE instruction, no native code (`--interpreter`)."
+        },
+        "codedesigner.ps2Emulator.gsInline": {
+          "type": "boolean",
+          "default": false,
+          "order": 11,
+          "markdownDescription": "Run the GS renderer on the emulation's thread instead of its own (`--gs-inline`)."
+        },
+        "codedesigner.ps2Emulator.mcp": {
+          "type": "boolean",
+          "default": false,
+          "order": 12,
+          "markdownDescription": "Also serve Ps2Emulator's MCP tools over HTTP at `http://<debugServer>/mcp` (`--mcp`)."
+        },
+        "codedesigner.ps2Emulator.mcpReadonly": {
+          "type": "boolean",
+          "default": false,
+          "order": 13,
+          "markdownDescription": "With `mcp`: leave out the tools that write memory or registers (`--readonly`)."
+        },
+        "codedesigner.ps2Emulator.steps": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "order": 14,
+          "markdownDescription": "Stop after this many EE instructions (`--steps`). 0 runs until closed."
+        },
+        "codedesigner.ps2Emulator.trace": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "order": 15,
+          "markdownDescription": "Print the last N executed instructions when execution stops (`--trace`). 0 is off."
+        },
+        "codedesigner.ps2Emulator.extraArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "order": 16,
+          "markdownDescription": "Further `ps2` arguments, appended as given, one per item (for example `--press`, `cross@21g,start@25g`)."
         }
       }
     },
@@ -102,6 +199,10 @@
       {
         "command": "codedesigner.openElfFile",
         "title": "CodeDesigner: Open in Ps2Emulator"
+      },
+      {
+        "command": "codedesigner.openPs2EmulatorSettings",
+        "title": "CodeDesigner: Ps2Emulator Launch Settings"
       },
       {
         "command": "codedesigner.openGsFrameViewer",

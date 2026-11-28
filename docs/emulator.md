@@ -33,24 +33,39 @@ they fail with "Ps2Emulator is not connected".
 
 ## Running a game
 
-1. In the panel's **Connection** section, select `ps2.exe` as the emulator
-   (browse to your Ps2Emulator build), a BIOS and a game.
-2. **Run** starts the Bridge if needed, launches Ps2Emulator in a terminal
-   (`ps2 bios <bios> --disc <game> --debug-server <address> --window`),
-   waits for its debug server and connects. The live memory views, the
-   Preview (game view) and the archive cheats for the disc follow.
+How Ps2Emulator is launched is configuration: the `codedesigner.ps2Emulator.*`
+settings, one per `ps2` option (Settings → search `ps2Emulator`, or
+**CodeDesigner: Ps2Emulator Launch Settings**).
+
+1. Set `ps2.exe`, a BIOS and a disc. The panel's **Connection** section shows
+   them; its **…** buttons pick a file into the setting, and **Settings** opens
+   the rest. Picking a BIOS also sets the NVRAM to the `.nvm` beside it.
+2. **Run** starts the Bridge if needed, launches Ps2Emulator in a terminal with
+   the command line the settings make (shown under the files, e.g.
+   `--debug-server 127.0.0.1:28100 --window --network`), waits for its debug
+   server and connects. The live memory views, the Preview (game view) and the
+   archive cheats for the disc follow.
 3. **Kill** closes it; **Restart** closes it and runs again.
 
-Settings:
-
-| Setting | Meaning |
+| Setting | `ps2` option |
 |---|---|
-| `codedesigner.ps2Emulator.debugServer` | The debug server's address (default `127.0.0.1:28100`) |
-| `codedesigner.ps2Emulator.network` | Start with the network adapter (`--network`): DHCP, DNS and the internet through a user-mode NAT |
+| `path` | the `ps2.exe` to run |
+| `bios` | `ps2 bios <bios>` (or `--bios` with an ELF) |
+| `disc` | `--disc`; also the game snapshots, labels and cheats belong to |
+| `elf` | run `ps2 elf <elf>` instead of booting the BIOS |
+| `nvram` | `--nvram`; empty: the `.nvm` beside the BIOS, else one in the extension's storage |
+| `memcard` | `--memcard`; empty: one in the extension's storage |
+| `debugServer` | `--debug-server` (default `127.0.0.1:28100`) |
+| `network` | `--network`: DHCP, DNS and the internet through a user-mode NAT |
+| `window` | `--window` (on by default) |
+| `renderer` | `--renderer gpu\|cpu` (default: the emulator's choice) |
+| `interpreter`, `gsInline` | `--interpreter`, `--gs-inline` |
+| `mcp`, `mcpReadonly` | `--mcp`, `--readonly` |
+| `steps`, `trace` | `--steps`, `--trace` (0: off) |
+| `extraArgs` | anything else, appended as given (e.g. `--press`, `cross@21g`) |
 
-The NVRAM (BIOS settings) and the memory card live in the extension's
-storage. The NVRAM starts as a copy of the `.NVM` beside the BIOS, so the
-BIOS does not stop at its language screen.
+The old form's selections (`codedesigner-settings.json`) move into these
+settings the first time the extension starts.
 
 **CodeDesigner: Connect to Ps2Emulator** attaches to an emulator started by
 hand (`ps2 … --debug-server <port>`). **Open in Ps2Emulator** on an `.elf`
