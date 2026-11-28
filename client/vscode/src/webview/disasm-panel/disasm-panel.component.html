@@ -93,12 +93,7 @@
 
 <div id="tab-settings" class="tab-content" [style.display]="activeTab === 'settings' ? 'block' : 'none'">
   <app-settings-tab
-    [emulators]="emulators"
-    [biosOptions]="biosOptions"
-    [gameOptions]="gameOptions"
-    [selectedEmulator]="selectedEmulator"
-    [selectedBios]="selectedBios"
-    [selectedGame]="selectedGame"
+    [launch]="launch"
     [isConnected]="isConnected"
     [emulatorProcessRunning]="emulatorProcessRunning"
     [snapshots]="snapshots"
@@ -122,12 +117,8 @@
     (docsClick)="openDocs()"
     (archiveDocsClick)="openArchiveDocs()"
     (importBinClick)="importBin()"
-    (emulatorChange)="onSelectedEmulatorChange($event)"
-    (biosChange)="onSelectedBiosChange($event)"
-    (gameChange)="onSelectedGameChange($event)"
-    (browseEmulatorClick)="browseEmulator()"
-    (browseBiosClick)="browseBios()"
-    (browseGameClick)="browseGame()"
+    (browseLaunchPath)="browseLaunchPath($event)"
+    (openLaunchSettingsClick)="openLaunchSettings()"
     (openSnapshotClick)="openSnapshot($event)"
     (reloadSnapshotClick)="reloadSnapshot($event)"
     (openAiConfigClick)="onOpenAiConfig()"

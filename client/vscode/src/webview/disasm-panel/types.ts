@@ -7,9 +7,22 @@ export interface ArchiveCheat {
   enabled: boolean;
 }
 
-export interface EmuOption {
-  label: string;
+/** A file launch setting (`codedesigner.ps2Emulator.<key>`) as the Connection section shows it. */
+export interface LaunchSummaryFile {
+  key: 'path' | 'bios' | 'nvram' | 'disc' | 'elf';
+  /** As set; empty when unset. */
   value: string;
+  /** Set and found on disk. */
+  exists: boolean;
+}
+
+/** The launch settings as the Connection section shows them. */
+export interface LaunchSummary {
+  files: LaunchSummaryFile[];
+  /** The options Run passes after the files, e.g. `--debug-server 127.0.0.1:28100 --window`. */
+  options: string;
+  /** Why Run cannot start, or empty. */
+  problem: string;
 }
 
 export interface SnapshotEntry {
