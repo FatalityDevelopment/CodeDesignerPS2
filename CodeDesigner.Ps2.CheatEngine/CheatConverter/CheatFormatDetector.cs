@@ -71,9 +71,9 @@ namespace CodeDesigner.Ps2.CheatEngine
             int hexCount = lines.Count(l => HexPair.IsMatch(l));
             if (hexCount == 0) return CheatFormat.Raw;
 
-            // BEEFC0DE or BEEFC0DF → CodeBreaker V7
-            if (lines.Any(l => l.StartsWith("BEEFC0DE", StringComparison.OrdinalIgnoreCase) ||
-                               l.StartsWith("BEEFC0DF", StringComparison.OrdinalIgnoreCase)))
+            // A BEEFC0DE or BEEFC0DF beefcode, raw or v1-encrypted (B4336FA9 4DFEFB79 is BEEFC0DE 00000000)
+            // → CodeBreaker V7
+            if (CodeBreakerCipher.Detect(input) == CheatFormat.CodeBreakerV7)
                 return CheatFormat.CodeBreakerV7;
 
             // DEADFACE → Action Replay 2
