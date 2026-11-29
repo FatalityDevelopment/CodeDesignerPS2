@@ -130,17 +130,59 @@ namespace CodeDesigner.Ps2.TestProject
             AssertRoundTrip(new ActionReplay2Converter { UseAr1Seed = true }, SampleCodes);
         }
 
-        [TestMethod]
-        public void Ar2_Encode_EmitsDeadfaceLine()
+        // Known answers below come from Omniconvert's own ar2.c and gs3.c (GPL v2 or later),
+        // compiled and run on these codes.
+        private static readonly RawCode[] OmniCodes = {
+            new RawCode(0xF0100008, 0x0010A2B0), // enable code
+            new RawCode(0x2033ABCD, 0x000003E7),
+            new RawCode(0x10100004, 0x00000064),
+            new RawCode(0x0034FF00, 0x000000FF),
+        };
+
+        private static void AssertKnownAnswer(ICheatCodeConverter conv, RawCode[] raw, string encoded)
         {
-            var conv  = new ActionReplay2Converter();
-            var codes = new[] { new RawCode(0x200133AC, 0x000003E8) };
-            string enc = conv.Encode(codes);
-            // The first line of the encoded AR2 output should decode back to DEADFACE
-            string firstLine = enc.Split('\n')[0].Trim();
-            var decoded = conv.Decode(enc);
+            Assert.AreEqual(encoded, conv.Encode(raw));
+            CollectionAssert.AreEqual(raw, conv.Decode(encoded).ToList());
+        }
+
+        [TestMethod]
+        public void Ar1_KnownVectors()
+        {
+            AssertKnownAnswer(new ActionReplay2Converter { UseAr1Seed = true }, OmniCodes,
+                "EC878330 14468555\n1CA62CF5 1456E404\n4C87832C 1456E781\n3CA38028 1456E70C");
+        }
+
+        [TestMethod]
+        public void Ar2_KnownVectors_DefaultKey()
+        {
+            // The enable code brings in DEADFACE 05100518 (the key), itself AR1-encrypted.
+            AssertKnownAnswer(new ActionReplay2Converter(), OmniCodes,
+                "0E3C7DF2 1746EAAD\nEC878330 14468555\n1CA62CF5 1456E404\n4C87832C 1456E781\n3CA38028 1456E70C");
+        }
+
+        [TestMethod]
+        public void Ar2_KnownVectors_Key04030209()
+        {
+            var conv = new ActionReplay2Converter { Key = 0x04030209 };
+            Assert.AreEqual(
+                "0E3C7DF2 1853E59E\nEE8EFE86 BCB93D33\nDEAB4BCD BCA99E6A\nCE8EFEFA BCA99BE7\nFEAAFFFE BCA99B82",
+                conv.Encode(OmniCodes));
+            // The list starts with the AR1 seed: its DEADFACE line switches to the key.
+            CollectionAssert.AreEqual(OmniCodes, new ActionReplay2Converter().Decode(
+                "0E3C7DF2 1853E59E\nEE8EFE86 BCB93D33\nDEAB4BCD BCA99E6A\nCE8EFEFA BCA99BE7\nFEAAFFFE BCA99B82").ToList());
+            // Without an enable code no key code is added, and the codes use the key directly.
+            AssertKnownAnswer(conv, OmniCodes.Skip(1).ToArray(),
+                "DEAB4BCD BCA99E6A\nCE8EFEFA BCA99BE7\nFEAAFFFE BCA99B82");
+        }
+
+        [TestMethod]
+        public void Ar2_Encode_EmitsDeadfaceLineBeforeEnableCode()
+        {
+            var conv = new ActionReplay2Converter();
+            string enc = conv.Encode(new[] { new RawCode(0xF0100008, 0x0010A2B0) });
+            Assert.AreEqual(2, enc.Split('\n').Length);
             // DEADFACE line is consumed as a seed line, not emitted as a code
-            Assert.AreEqual(1, decoded.Count);
+            Assert.AreEqual(1, conv.Decode(enc).Count);
         }
 
         [TestMethod]
@@ -164,17 +206,77 @@ namespace CodeDesigner.Ps2.TestProject
         }
 
         [TestMethod]
-        public void Cb1_Decrypt_KnownVector()
+        public void Cb1_Converter_KnownVectors()
         {
-            // Known CB1 encrypted pair from community documentation.
-            // This exercises the cipher against a reference value.
-            // The encrypted form of 0x200133AC 0x000003E8 should decrypt back to itself
-            // after CB1 → plain → CB1 round-trip.
-            var conv   = new CodeBreakerV1Converter();
-            var codes  = new[] { new RawCode(0x200133AC, 0x000003E8) };
-            string enc = conv.Encode(codes);
-            var dec    = conv.Decode(enc);
-            Assert.AreEqual(new RawCode(0x200133AC, 0x000003E8), dec[0]);
+            // beef.txt / beef.enc "Test 2: v1 encrypted"
+            var raw = new[] {
+                new RawCode(0x9029BEAC, 0x0C0A9225),
+                new RawCode(0x201F6024, 0x00000000),
+                new RawCode(0x2096F5B8, 0x000000BE),
+            };
+            const string v1 = "9A545CC6 188CBCFB\n2A973DBD 00000000\n2A03B60A 000000BE";
+            var conv = new CodeBreakerV1Converter();
+            Assert.AreEqual(v1, conv.Encode(raw));
+            CollectionAssert.AreEqual(raw, conv.Decode(v1).ToList());
+        }
+
+        [TestMethod]
+        public void Cb1_RoundTrip_EveryCommand()
+        {
+            for (uint cmd = 0; cmd < 16; cmd++)
+            {
+                uint addr = (cmd << 28) | 0x0123456;
+                var (a, v) = CodeBreakerCipher.Cb1Encrypt(addr, 0xDEADBEEF);
+                Assert.AreEqual((addr, 0xDEADBEEFu), CodeBreakerCipher.Cb1Decrypt(a, v), $"command {cmd:X}");
+            }
+        }
+
+        [TestMethod]
+        public void Cb1_CommonV7Key_IsB4336FA9_4DFEFB79()
+        {
+            Assert.AreEqual((0xB4336FA9u, 0x4DFEFB79u), CodeBreakerCipher.Cb1Encrypt(0xBEEFC0DE, 0));
+            Assert.AreEqual((0xBEEFC0DEu, 0u), CodeBreakerCipher.Cb1Decrypt(0xB4336FA9, 0x4DFEFB79));
+        }
+
+        // -----------------------------------------------------------------------
+        // CodeBreaker lists: known answers from cb2util's fixtures (test/cheats,
+        // Copyright (C) 2006-2013 Mathias Lafeldt, MIT License: see Fixtures/cb2util/LICENSE)
+        // -----------------------------------------------------------------------
+
+        private static string Fixture(string name)
+        {
+            using var stream = typeof(TestCheatCodeConverter).Assembly.GetManifestResourceStream("cb2util." + name)
+                ?? throw new System.InvalidOperationException($"missing fixture {name}");
+            using var reader = new System.IO.StreamReader(stream);
+            return reader.ReadToEnd().Replace("\r\n", "\n").TrimEnd();
+        }
+
+        /// <summary>One test block of beef.enc / beef.txt, by its title.</summary>
+        private static string Block(string text, string title)
+        {
+            int start = text.IndexOf($"\"{title}\"", System.StringComparison.Ordinal);
+            int end = text.IndexOf("\n\n\"", start, System.StringComparison.Ordinal);
+            return end < 0 ? text.Substring(start) : text.Substring(start, end - start);
+        }
+
+        [TestMethod]
+        [DataRow("beef")]
+        [DataRow("gtlcpimp")]
+        [DataRow("games3")]
+        public void Cb_DecryptList_MatchesCb2util(string name)
+        {
+            Assert.AreEqual(Fixture(name + ".txt"), CodeBreakerCipher.DecryptList(Fixture(name + ".enc")));
+        }
+
+        [TestMethod]
+        public void Cb_EncryptList_MatchesCb2utilV1AndV7()
+        {
+            string enc = Fixture("beef.enc");
+            string raw = Block(Fixture("beef.txt"), "Test 1: raw");
+            Assert.AreEqual(Block(enc, "Test 2: v1 encrypted"),
+                CodeBreakerCipher.EncryptList(raw, v7: false).Replace("Test 1: raw", "Test 2: v1 encrypted"));
+            Assert.AreEqual(Block(enc, "Test 3: v7 encrypted"),
+                CodeBreakerCipher.EncryptList(raw, v7: true).Replace("Test 1: raw", "Test 3: v7 encrypted"));
         }
 
         // -----------------------------------------------------------------------
@@ -182,12 +284,18 @@ namespace CodeDesigner.Ps2.TestProject
         // -----------------------------------------------------------------------
 
         [TestMethod]
-        public void Cb7_Decode_EmitsBeefc0deLine()
+        public void Cb7_Converter_KnownVectors()
         {
+            // beef.txt / beef.enc "Test 3: v7 encrypted": the common key, then the v7 codes.
+            var raw = new[] {
+                new RawCode(0x9029BEAC, 0x0C0A9225),
+                new RawCode(0x201F6024, 0x00000000),
+                new RawCode(0x2096F5B8, 0x000000BE),
+            };
+            const string v7 = "B4336FA9 4DFEFB79\nD08F3A49 00078A53\n3818DDE5 E72B2B16\n973E0B2A A7D4AF10";
             var conv = new CodeBreakerV7Converter();
-            string enc = conv.Encode(new[] { new RawCode(0x200133AC, 0x000003E8) });
-            Assert.IsTrue(enc.StartsWith("BEEFC0DE", System.StringComparison.OrdinalIgnoreCase),
-                "CB7 output should begin with BEEFC0DE key line.");
+            Assert.AreEqual(v7, conv.Encode(raw));
+            CollectionAssert.AreEqual(raw, conv.Decode(v7).ToList());
         }
 
         [TestMethod]
@@ -197,38 +305,38 @@ namespace CodeDesigner.Ps2.TestProject
         }
 
         [TestMethod]
-        public void Cb7_Decode_WithoutBeefc0deHeader_UsesDefaultSeed()
+        public void Cb7_RoundTrip_ReKeyAndBeefc0df()
         {
-            // Codes encoded with BEEFC0DE 00000000 (seed=0) should decode identically
-            // whether or not the BEEFC0DE line is included in the input.
-            var conv = new CodeBreakerV7Converter();
-            var src  = new[] { new RawCode(0x200133AC, 0x000003E8) };
-
-            string withHeader    = conv.Encode(src);                                      // BEEFC0DE 00000000\nXXXX XXXX
-            string withoutHeader = string.Join("\n", withHeader.Split('\n').Skip(1));    // strip BEEFC0DE line
-
-            var decodedWith    = conv.Decode(withHeader);
-            var decodedWithout = conv.Decode(withoutHeader);
-
-            Assert.AreEqual(decodedWith.Count, decodedWithout.Count,
-                "Code count should match with and without BEEFC0DE header.");
-            for (int i = 0; i < decodedWith.Count; i++)
-                Assert.AreEqual(decodedWith[i], decodedWithout[i],
-                    $"Code at index {i} should decode identically with or without BEEFC0DE header.");
+            string raw = string.Join("\n", "\"Game\"", "Codes", "2096F5B8 000000BE", "BEEFC0DF 12345678",
+                "00000000 00000000", "201F6024 00000000", "4011A050 00020001", "00000000 00000000");
+            // The keying lines (the beefcodes, and the line after BEEFC0DF) are left out when decrypting.
+            string expected = string.Join("\n", "\"Game\"", "Codes", "2096F5B8 000000BE", "201F6024 00000000",
+                "4011A050 00020001", "00000000 00000000");
+            Assert.AreEqual(expected, CodeBreakerCipher.DecryptList(CodeBreakerCipher.EncryptList(raw, v7: true)));
         }
 
         [TestMethod]
-        public void Cb7_Decode_KnownVector_NoHeader()
+        public void Cb7_ModInverse_InvertsOddNumbers()
         {
-            // Known CB7 code: 90333610 0C0CCD2C was encoded with BEEFC0DE 00000000 (seed=0).
-            // Without the header the converter must still produce the correct plaintext.
-            var conv    = new CodeBreakerV7Converter();
-            var decoded = conv.Decode("90333610 0C0CCD2C");
-            Assert.AreEqual(1, decoded.Count, "Should decode exactly one code.");
-            // The expected raw values come from decoding with the BEEFC0DE 00000000 header.
-            var expected = conv.Decode("BEEFC0DE 00000000\n90333610 0C0CCD2C");
-            Assert.AreEqual(expected[0], decoded[0],
-                $"Expected {expected[0].Address:X8} {expected[0].Value:X8} but got {decoded[0].Address:X8} {decoded[0].Value:X8}.");
+            foreach (uint x in new uint[] { 1, 3, 0xBEEFC0DF, 0xFFFFFFFF, 0x12345679 })
+                Assert.AreEqual(1u, x * CodeBreakerCipher.ModInverse(x));
+        }
+
+        [TestMethod]
+        public void Cb_Detect_TellsRawV1AndV7Apart()
+        {
+            string enc = Fixture("beef.enc");
+            Assert.AreEqual(CheatFormat.Raw, CodeBreakerCipher.Detect(Block(enc, "Test 1: raw")));
+            Assert.AreEqual(CheatFormat.CodeBreakerV1, CodeBreakerCipher.Detect(Block(enc, "Test 2: v1 encrypted")));
+            Assert.AreEqual(CheatFormat.CodeBreakerV7, CodeBreakerCipher.Detect(Block(enc, "Test 3: v7 encrypted")));
+            Assert.IsNull(CodeBreakerCipher.Detect("no codes here"));
+        }
+
+        [TestMethod]
+        public void Detector_IdentifiesCb7ByV1EncryptedBeefcode()
+        {
+            Assert.AreEqual(CheatFormat.CodeBreakerV7,
+                CheatFormatDetector.Detect(Block(Fixture("beef.enc"), "Test 3: v7 encrypted")));
         }
 
         // -----------------------------------------------------------------------
@@ -244,6 +352,46 @@ namespace CodeDesigner.Ps2.TestProject
                 new RawCode(0x200133AC, 0x000003E8),  // key = 0 (raw)
             };
             AssertRoundTrip(conv, codes);
+        }
+
+        // A two-line code (type 4) between one-line codes, as Omniconvert's gs3.c encrypts it.
+        private static readonly RawCode[] Gs3Codes = {
+            new RawCode(0x0034FF00, 0x000000FF),
+            new RawCode(0x2033ABCD, 0x000003E7),
+            new RawCode(0x10100004, 0x00000064),
+            new RawCode(0x40123450, 0x00020001),
+            new RawCode(0x00000001, 0x00000000),
+            new RawCode(0x1022CC00, 0x0000BEEF),
+        };
+
+        [TestMethod]
+        [DataRow((byte)1, "0335B985 000000FF\n2347F148 000003E7\n13FD438C 00000064\n439F4D84 00020001\n3942D7E1 9BABB1E0\n12778B84 0000BEEF")]
+        [DataRow((byte)2, "04009A6E 9E34534E\n24001B38 BCB4313E\n14C0B628 BE74452C\n4450B728 307443CC\n3942D7E1 9BABB1E0\n1440BA72 BD3CDF06")]
+        [DataRow((byte)3, "062E7802 000000FF\n2629855D 000003E7\n160AE0F5 00000064\n460897C7 00020001\n5963E5C2 0CA57A65\n16387877 0000BEEF")]
+        [DataRow((byte)4, "082E3A40 0CA57A3E\n282965BD 0CA5E485\n180ACDD8 0CA57AB1\n4808FFAF 0C157A56\n5963E5C2 0CA57A65\n18384F40 0CA591DF")]
+        public void Gs3_KnownVectors(byte key, string encoded)
+        {
+            AssertKnownAnswer(new GameSharkV3Converter { Key = key }, Gs3Codes, encoded);
+        }
+
+        [TestMethod]
+        public void Gs3_Encode_DefaultsToKey4()
+        {
+            Assert.AreEqual(new GameSharkV3Converter { Key = 4 }.Encode(Gs3Codes), new GameSharkV3Converter().Encode(Gs3Codes));
+        }
+
+        [TestMethod]
+        public void Gs3_Decode_SeedRefreshAndVerifier()
+        {
+            // A GS5 verifier line (dropped), a key 7 seed refresh (kept as it is), then key 4 codes
+            // under the refreshed tables.
+            var decoded = new GameSharkV3Converter().Decode(
+                "76012340 00000000\n0E00ABCD 00001234\n28297792 49078494\n180AF252 490735DE");
+            CollectionAssert.AreEqual(new[] {
+                new RawCode(0x0E00ABCD, 0x00001234),
+                new RawCode(0x2033ABCD, 0x000003E7),
+                new RawCode(0x10100004, 0x00000064),
+            }, decoded.ToList());
         }
 
         // -----------------------------------------------------------------------
