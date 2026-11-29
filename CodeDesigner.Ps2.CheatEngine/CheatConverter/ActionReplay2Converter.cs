@@ -216,6 +216,50 @@ namespace CodeDesigner.Ps2.CheatEngine
         private static (uint, uint) Encrypt(uint addr, uint val, byte[] seed) =>
             (Ar2Encrypt(addr, seed[0], seed[1]), Ar2Encrypt(val, seed[2], seed[3]));
 
+        /// <summary>
+        /// Omniconvert's <c>ar2BatchDecryptArr</c>: decrypts address/value word pairs starting from
+        /// <paramref name="seed"/>; a <c>DEADFACE</c> pair changes the seed and is removed.
+        /// </summary>
+        internal static List<uint> DecryptWords(IReadOnlyList<uint> words, uint seed)
+        {
+            byte[] s = SeedToBytes(seed);
+            var output = new List<uint>(words.Count);
+            for (int i = 0; i + 1 < words.Count; i += 2)
+            {
+                uint addr = Ar2Decrypt(words[i], s[0], s[1]);
+                uint val = Ar2Decrypt(words[i + 1], s[2], s[3]);
+                if (addr == DeadFaceAddr)
+                {
+                    s = SeedToBytes(val);
+                    continue;
+                }
+                output.Add(addr);
+                output.Add(val);
+            }
+            return output;
+        }
+
+        /// <summary>
+        /// Omniconvert's <c>ar2BatchEncryptArr</c>: encrypts address/value word pairs starting from
+        /// <paramref name="seed"/>; a <c>DEADFACE</c> pair is kept and changes the seed after it
+        /// (unless its value is <c>FFFFFFFF</c>).
+        /// </summary>
+        internal static List<uint> EncryptWords(IReadOnlyList<uint> words, uint seed)
+        {
+            byte[] s = SeedToBytes(seed);
+            uint next = 0xFFFFFFFF;
+            var output = new List<uint>(words.Count);
+            for (int i = 0; i + 1 < words.Count; i += 2)
+            {
+                if (words[i] == DeadFaceAddr) next = words[i + 1];
+                var (addr, val) = Encrypt(words[i], words[i + 1], s);
+                output.Add(addr);
+                output.Add(val);
+                if (next != 0xFFFFFFFF) s = SeedToBytes(next);
+            }
+            return output;
+        }
+
         /// <inheritdoc/>
         public IReadOnlyList<RawCode> Decode(string input)
         {

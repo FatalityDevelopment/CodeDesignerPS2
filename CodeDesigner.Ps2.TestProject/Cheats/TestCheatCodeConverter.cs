@@ -114,6 +114,111 @@ namespace CodeDesigner.Ps2.TestProject
             Assert.AreEqual(1, decoded.Count);
         }
 
+        // Known answers: omniconvert's own conversions of a corpus covering every command type
+        // (GPL v2 or later; see Fixtures/omniconvert).
+
+        private static string Resource(string name)
+        {
+            using var stream = typeof(TestCheatCodeConverter).Assembly.GetManifestResourceStream(name)
+                ?? throw new System.InvalidOperationException($"missing fixture {name}");
+            using var reader = new System.IO.StreamReader(stream);
+            return reader.ReadToEnd().Replace("\r\n", "\n").TrimEnd();
+        }
+
+        /// <summary>A fixture's cheats: name, then its lines.</summary>
+        private static List<(string Name, string[] Lines)> Cheats(string name) =>
+            Resource("omniconvert." + name).Split("\n\n")
+                .Select(b => b.Split('\n'))
+                .Select(l => (l[0], l.Skip(1).ToArray()))
+                .ToList();
+
+        private static List<RawCode> Hex(IEnumerable<string> lines) =>
+            new RawConverter().Decode(string.Join("\n", lines)).ToList();
+
+        /// <summary>MSVC's rand() after srand(1), which omniconvert's AR MAX code ids came from.</summary>
+        private static System.Func<int> MsvcRand()
+        {
+            uint state = 1;
+            return () =>
+            {
+                state = state * 214013 + 2531011;
+                return (int)((state >> 16) & 0x7FFF);
+            };
+        }
+
+        [TestMethod]
+        public void ArMax_Decode_MatchesOmniconvert()
+        {
+            var input = Cheats("armax-to-raw.in");
+            var expected = Cheats("armax-to-raw.out");
+            int checkedCheats = 0;
+            for (int i = 0; i < input.Count; i++)
+            {
+                Assert.AreEqual(expected[i].Name, input[i].Name);
+                string armax = string.Join("\n", input[i].Lines);
+                if (expected[i].Lines.Length == 0)
+                {
+                    // omniconvert could not translate this cheat to raw (or had no AR MAX code for it).
+                    if (input[i].Lines.Length > 0)
+                        Assert.ThrowsException<System.NotSupportedException>(() => new ArMaxConverter().Decode(armax), input[i].Name);
+                    continue;
+                }
+                CollectionAssert.AreEqual(Hex(expected[i].Lines), new ArMaxConverter().Decode(armax).ToList(), input[i].Name);
+                checkedCheats++;
+            }
+            Assert.IsTrue(checkedCheats >= 15, $"only {checkedCheats} cheats compared");
+        }
+
+        [TestMethod]
+        public void ArMax_Encode_MatchesOmniconvert()
+        {
+            var input = Cheats("raw-to-armax.in");
+            var expected = Cheats("raw-to-armax.out");
+            var conv = new ArMaxConverter { Random = MsvcRand() };
+            int checkedCheats = 0;
+            for (int i = 0; i < input.Count; i++)
+            {
+                string name = input[i].Name;
+                Assert.AreEqual(expected[i].Name, name);
+                var raw = Hex(input[i].Lines);
+                if (expected[i].Lines[0].StartsWith("!"))
+                {
+                    // A translation error: no verifier, so no random numbers are drawn.
+                    Assert.ThrowsException<System.NotSupportedException>(() => conv.Encode(raw), name);
+                    continue;
+                }
+                string encoded = conv.Encode(raw);
+                // omniconvert masks a pointer write's address with `0xFFFFFF + load offset`; the port adds them.
+                if (name == "Pointer") continue;
+                Assert.AreEqual(string.Join("\n", expected[i].Lines), encoded, name);
+                checkedCheats++;
+            }
+            Assert.IsTrue(checkedCheats >= 15, $"only {checkedCheats} cheats compared");
+        }
+
+        [TestMethod]
+        public void ArMax_Encode_PointerAddsLoadOffset()
+        {
+            // 6: pointer write, 8-bit, address 0x345678, load offset 0x10: the address is 0x345688
+            // (omniconvert gives 0x000008). AR MAX's 8-bit pointer keeps the offset as 0x100, as
+            // omniconvert's own round trip does.
+            var conv = new ArMaxConverter();
+            var decoded = conv.Decode(conv.Encode(new[] { new RawCode(0x60345678, 0x00000010), new RawCode(0x00010001, 0x00000004) }));
+            CollectionAssert.AreEqual(new[] {
+                new RawCode(0x60345688, 0x00000000), new RawCode(0x00000100, 0x00000004),
+            }, decoded.ToList());
+        }
+
+        [TestMethod]
+        public void ArMax_Decode_RejectsBadChecksum()
+        {
+            var conv = new ArMaxConverter();
+            // A cheat's second line from another cheat: the checksum no longer matches.
+            var cheats = Cheats("raw-to-armax.out");
+            string spliced = cheats[0].Lines[0] + "\n" + cheats[1].Lines[1];
+            Assert.ThrowsException<System.FormatException>(() => conv.Decode(spliced));
+        }
+
         // -----------------------------------------------------------------------
         // Action Replay 2
         // -----------------------------------------------------------------------
@@ -456,7 +561,8 @@ namespace CodeDesigner.Ps2.TestProject
         public void CrossFormat_ArMaxToRawToArMax_RoundTrip()
         {
             // Start with ARMax, decode to raw, re-encode to ARMax, verify equal
-            var armax   = new ArMaxConverter();
+            // (with the same code id in both verifiers)
+            var armax   = new ArMaxConverter { Random = () => 0x1234 };
             var raw     = new RawConverter();
             var srcCodes = new[] { new RawCode(0x200133AC, 0x000003E8) };
 
