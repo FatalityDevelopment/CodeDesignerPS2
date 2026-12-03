@@ -5,7 +5,7 @@ The scripts run against either of two setups:
   Code Designer          PCSX2 with Code Designer's bridge on 127.0.0.1:8765, and the CodeDesigner.Ps2.Multiplayer
                          server with its debug API ($env:Online__DebugApiPort = '10090').
   Code Designer Studio   Ps2Emulator: Studio serves the same bridge on 127.0.0.1:8765, and the emulator's own online
-                         servers serve the debug API when Settings > PS2 Online > Debug Api Port is set (10090).
+                         servers serve the debug API when Settings > PS2 Online > Debug Api Enabled is on (port 10090).
 
 Both serve the same bridge commands and debug API, so the scripts only need to know where they are:
 
@@ -94,8 +94,8 @@ def debug_api_help(url=None):
     url = url or debug_api_url()
     port = url.rsplit(":", 1)[-1].split("/")[0]
     return (f"Server debug API not reachable at {url}.\n"
-            f"  Ps2Emulator (Code Designer Studio): set Settings > PS2 Online > Debug Api Port to {port}, then start "
-            f"the emulator with Online on.\n"
+            f"  Ps2Emulator (Code Designer Studio): turn on Settings > PS2 Online > Debug Api Enabled (port {port}), "
+            f"then start the emulator with Online on.\n"
             f"  Code Designer: start its multiplayer server with $env:Online__DebugApiPort = '{port}' "
             f"(the Debug page's \"Start Code Designer's server\").")
 

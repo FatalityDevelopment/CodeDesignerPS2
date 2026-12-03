@@ -1,7 +1,7 @@
 """Server-side debug tasks for connected players (PCSX2, Ps2Emulator or real consoles on your server).
 
 Needs a server with the debug API on port 10090: Code Designer's multiplayer server ($env:Online__DebugApiPort =
-'10090'), or Ps2Emulator's online servers (Code Designer Studio: Settings > PS2 Online > Debug Api Port). See
+'10090'), or Ps2Emulator's online servers (Code Designer Studio: Settings > PS2 Online > Debug Api Enabled). See
 ../environment.py for using another address.
 Memory commands go over the player's lobby connection (RAW_MEMORY cheat queries / SERVER_MEMORY_POKE);
 packet commands go into the DME game world as app messages from a fake client (add one with socom_bots.py).
