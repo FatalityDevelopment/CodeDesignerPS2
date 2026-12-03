@@ -4,7 +4,7 @@ Read-only on the ISO. One pack per unique CA model (by its name hash), named m3N
 skeleton/texture templates come from the SOCOM II library (ca2s2.TEMPLATE / SAMPLE16 - run rip_socom2.py first).
 
     python rip_ca.py                                   # -> F:/SOCOM Packs/SOCOMCA/packs + catalog.json + README.md
-    python rip_ca.py --card "<PCSX2 folder card>"      # also install every pack (31+ MB - more than one 8 MB card)
+    python rip_ca.py --card "<folder memory card>"      # also install every pack (31+ MB - more than one 8 MB card)
 
 A ca_<hash> model has no SOCOM II chartype yet; to spawn one now, convert it with ca2s2.py --as <an existing model the
 map does not load> (e.g. con_pow01 -> spawn mp_pow1).
@@ -56,7 +56,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--iso", default=ca.ISO)
     ap.add_argument("--out", default="F:/SOCOM Packs/SOCOMCA/packs")
-    ap.add_argument("--card", help="also install every pack into this PCSX2 folder memory card")
+    ap.add_argument("--card", help="also install every pack into this folder memory card (PCSX2 or Ps2Emulator)")
     a = ap.parse_args()
     tpl = ca2s2.template()
     os.makedirs(a.out, exist_ok=True)
