@@ -2,7 +2,7 @@
 
 Needs: the Code Designer bridge on 127.0.0.1:8765 (Code Designer with PCSX2, or Code Designer Studio with
 Ps2Emulator), and the server debug API on port 10090 (Code Designer's multiplayer server with
-$env:Online__DebugApiPort = '10090', or Ps2Emulator's online servers with Studio's PS2 Online > Debug Api Port set).
+$env:Online__DebugApiPort = '10090', or Ps2Emulator's online servers with Studio's PS2 Online > Debug Api Enabled on).
 See ../../environment.py for overriding where they are. You must be the HOST, sitting in a game lobby.
 
     python socom_bots.py login              auto-login with the account in ../auto_login.local.json (git-ignored)
