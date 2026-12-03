@@ -1,5 +1,5 @@
-"""Compile a .cds through the CodeDesigner bridge and write it into the running game
-with the EE paused (PINE writes race the recompiler otherwise).
+"""Compile a .cds through the Code Designer bridge (Code Designer with PCSX2, or Code Designer Studio with
+Ps2Emulator) and write it into the running game with the EE paused (writes race PCSX2's recompiler otherwise).
 
 Hook words (any address listed with --last, default the ESP hook 0x002167C0) are written
 after everything else, so the target code is complete before anything jumps to it.
@@ -7,9 +7,14 @@ after everything else, so the target code is complete before anything jumps to i
 usage: python cds_install.py esp.cds [--dry] [--last 0x002167C0 ...] [--codes esp.codes.txt]
 """
 import argparse
+import os
 import json
 import socket
 import struct
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import environment  # noqa: E402  (Mods/environment.py: where the bridge is)
 
 
 def send(sock, f, cmd):
@@ -29,7 +34,10 @@ def main():
     args = ap.parse_args()
     last = {int(a, 16) & 0x1FFFFFF for a in args.last}
 
-    sock = socket.create_connection(("127.0.0.1", 8765), timeout=30)
+    try:
+        sock = socket.create_connection(environment.bridge_address(), timeout=30)
+    except OSError:
+        raise SystemExit(environment.bridge_help())
     f = sock.makefile("r", encoding="utf-8")
 
     res = send(sock, f, {"Command": "COMPILECDS", "Data": open(args.source, encoding="utf-8").read()})

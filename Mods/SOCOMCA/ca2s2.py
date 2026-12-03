@@ -1,7 +1,7 @@
 """Convert a SOCOM: Combined Assault character into a SOCOM II character pack (memory-card archive).
 
     python ca2s2.py --mission SP411 --model 0 --as con_pow01 --out mca0001
-    python ca2s2.py --mission SP411 --model 0 --as con_pow01 --out mca0001 --card "<PCSX2 folder card>"
+    python ca2s2.py --mission SP411 --model 0 --as con_pow01 --out mca0001 --card "<folder memory card>"
 
 The pack holds one model named --as. Giving it the name of an existing SOCOM II model that the current map does not
 load (con_pow01 = mp_pow1/mp_pow3, only on MP10/MP11) lets the game's own chartype spawn it:
@@ -337,7 +337,7 @@ def main():
     ap.add_argument("--as", dest="name", default="con_pow01", help="SOCOM II model name to give it")
     ap.add_argument("--out", default="mca0001", help="pack name (starts with m, max 7 characters)")
     ap.add_argument("--root", default="F:/SOCOM Packs/SOCOMCA/packs")
-    ap.add_argument("--card", help="also install into this PCSX2 folder memory card")
+    ap.add_argument("--card", help="also install into this folder memory card (PCSX2 or Ps2Emulator)")
     a = ap.parse_args()
     bp.check_pack_name(a.out)
     clib = next(ca.Clib(d) for m, d in ca.Disc().clibs() if m == a.mission.upper())

@@ -1,7 +1,9 @@
-"""SOCOM II 12v12 lobby bots (PCSX2 testing).
+"""SOCOM II 12v12 lobby bots (PCSX2 or Ps2Emulator testing).
 
-Needs: PCSX2 with the CodeDesigner bridge on 127.0.0.1:8765, and the multiplayer server started with
-the debug API on port 10090 ($env:Online__DebugApiPort = '10090'). You must be the HOST, sitting in a game lobby.
+Needs: the Code Designer bridge on 127.0.0.1:8765 (Code Designer with PCSX2, or Code Designer Studio with
+Ps2Emulator), and the server debug API on port 10090 (Code Designer's multiplayer server with
+$env:Online__DebugApiPort = '10090', or Ps2Emulator's online servers with Studio's PS2 Online > Debug Api Port set).
+See ../../environment.py for overriding where they are. You must be the HOST, sitting in a game lobby.
 
     python socom_bots.py login              auto-login with the account in ../auto_login.local.json (git-ignored)
     python socom_bots.py patch              apply the 12v12 codes (re-run after every login)
@@ -46,9 +48,12 @@ the debug API on port 10090 ($env:Online__DebugApiPort = '10090'). You must be t
 """
 import base64, re, json, os, socket, struct, sys, time, urllib.error, urllib.parse, urllib.request
 
-BRIDGE = ("127.0.0.1", 8765)
-API = "http://127.0.0.1:10090"
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", ".."))
+import environment  # noqa: E402  (Mods/environment.py: the bridge, the debug API and the memory cards)
+
+BRIDGE = environment.bridge_address()
+API = environment.debug_api_url()
 CODES = os.path.join(HERE, "..", "lobby_12v12.codes.txt")
 
 # Server RSA public modulus (Ps2Rsa.ServerKey) - the same key the server sends in the connect notify.
@@ -63,7 +68,10 @@ TEAM = {"seal": 0x40000001, "terr": 0x80000100}
 
 # -- bridge ---------------------------------------------------------------------
 def bridge(cmd):
-    s = socket.create_connection(BRIDGE)
+    try:
+        s = socket.create_connection(BRIDGE)
+    except OSError:
+        sys.exit(environment.bridge_help())
     s.sendall((json.dumps(cmd) + "\n").encode())
     buf = b""
     while not buf.endswith(b"\n"):
@@ -88,7 +96,7 @@ def api(path):
     except urllib.error.HTTPError as e:
         return f"HTTP {e.code}: {e.read().decode()}"
     except urllib.error.URLError:
-        sys.exit(f"Server debug API not reachable at {API} - start the server with $env:Online__DebugApiPort = '10090'")
+        sys.exit(environment.debug_api_help(API))
 
 def app(k, payload):
     return api(f"/app?from={k}&hex={payload.hex()}")
@@ -1101,13 +1109,12 @@ def armory_weapon(pack, record, teams=TEAM_SEAL | TEAM_TERR):
     if not lobby and struct.unpack("<I", rd(SEAL_PTR, 4))[0]:
         respawn()                                            # held weapons are built at spawn
 
-MEMCARDS = os.environ.get("SOCOM_MEMCARDS", os.path.expanduser("~/OneDrive/Documents/PCSX2/memcards"))
-CARD_FOLDERS = ("test.ps2",)                                  # PCSX2 slot 1 folder card (the packs card)
-
 def pack_on_card(pack):
-    """Is <NAME>.CDB installed on a folder memory card (build_charpack.install)? ZDB_Mount finds it there."""
+    """Is <NAME>.CDB installed on a folder memory card (build_charpack.install)? ZDB_Mount finds it there. The cards
+    are PCSX2's memcards/test.ps2 and Studio's emulator cards (environment.folder_cards, or SOCOM_CARDS)."""
     name = pack.upper()
-    return any(os.path.exists(os.path.join(MEMCARDS, c, "BASCUS-97275" + name, name + ".CDB")) for c in CARD_FOLDERS)
+    return any(os.path.exists(os.path.join(card, "BASCUS-97275" + name, name + ".CDB"))
+               for card in environment.folder_cards())
 
 def pack_lib_path(pack):
     folder = os.path.dirname(find_pack(pack))

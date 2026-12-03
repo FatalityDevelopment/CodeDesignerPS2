@@ -380,7 +380,7 @@ def main():
     ap.add_argument("--out", help="pack name: a PRESETS name, or any name for --models (starts with 'm', max 7 "
                                   "characters; also the archive and library name)")
     ap.add_argument("--all", action="store_true", help="build every pack in PRESETS")
-    ap.add_argument("--card", help="install into this PCSX2 folder memory card, e.g. "
+    ap.add_argument("--card", help="install into this folder memory card (PCSX2 or Ps2Emulator), e.g. "
                                    "%%USERPROFILE%%/OneDrive/Documents/PCSX2/memcards/test.ps2")
     ap.add_argument("--models", help="PACKAGE:model[,PACKAGE:model...] instead of the default set, e.g. "
                                      "MP82:rus_escort01 (one character per archive keeps each load small)")
