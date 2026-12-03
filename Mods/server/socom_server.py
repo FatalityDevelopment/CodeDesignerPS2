@@ -1,6 +1,8 @@
-"""Server-side debug tasks for connected players (PCSX2 or real consoles on your server).
+"""Server-side debug tasks for connected players (PCSX2, Ps2Emulator or real consoles on your server).
 
-Needs the multiplayer server running with the debug API ($env:Online__DebugApiPort = '10090').
+Needs a server with the debug API on port 10090: Code Designer's multiplayer server ($env:Online__DebugApiPort =
+'10090'), or Ps2Emulator's online servers (Code Designer Studio: Settings > PS2 Online > Debug Api Enabled). See
+../environment.py for using another address.
 Memory commands go over the player's lobby connection (RAW_MEMORY cheat queries / SERVER_MEMORY_POKE);
 packet commands go into the DME game world as app messages from a fake client (add one with socom_bots.py).
 
@@ -31,8 +33,11 @@ packet commands go into the DME game world as app messages from a fake client (a
 """
 import json, os, struct, sys, urllib.error, urllib.parse, urllib.request
 
-API = "http://127.0.0.1:10090"
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import environment  # noqa: E402  (Mods/environment.py: where the debug API is)
+
+API = environment.debug_api_url()
 CATALOG = os.path.join(HERE, "..", "SOCOM2", "packets", "packets.json")
 GAME_CLASS = 0x02
 POKE_CHUNK = 512
@@ -46,7 +51,7 @@ def api(path, **q):
     except urllib.error.HTTPError as e:
         sys.exit(f"server: {e.read().decode()}")
     except urllib.error.URLError:
-        sys.exit(f"Server debug API not reachable at {API} - start the server with $env:Online__DebugApiPort = '10090'")
+        sys.exit(environment.debug_api_help(API))
 
 def num(s):
     return int(s, 0) if isinstance(s, str) else int(s)

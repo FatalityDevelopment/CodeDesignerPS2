@@ -14,8 +14,17 @@ namespace CodeDesigner.Ps2.CheatEngine
     /// DES-based block cipher with a fixed key schedule.
     /// </para>
     /// <para>
-    /// Ported to C# from <c>armax.c</c> in the Omniconvert project
-    /// (Copyright © 2003–2004 Parasyte, © 2008 Pyriel; GPL v2).
+    /// Each cheat (a run of code lines) starts with a verifier: game id, code id, region and,
+    /// in the first word's top nibble, a checksum of the whole cheat. The codes after it are
+    /// byte-swapped and AR2-encrypted with the key <c>04030209</c>, and use AR MAX's own code
+    /// types, which this converter translates to and from the standard ones.
+    /// <see cref="Decode"/> reads every cheat in the input; <see cref="Encode"/> writes the codes
+    /// as one cheat with a new verifier (<see cref="GameId"/>, <see cref="Region"/>).
+    /// Codes that cannot be translated, or cheats whose checksum fails, throw.
+    /// </para>
+    /// <para>
+    /// Ported to C# from <c>armax.c</c>, <c>translate.c</c> and <c>omniconvert.c</c> in the
+    /// Omniconvert project (Copyright © 2003–2004 Parasyte, © 2008 Pyriel; GPL v2 or later).
     /// </para>
     /// </summary>
     public sealed class ArMaxConverter : ICheatCodeConverter
@@ -448,8 +457,10 @@ namespace CodeDesigner.Ps2.CheatEngine
             0x8C48,0x9DC1,0xAF5A,0xBED3,0xCA6C,0xDBE5,0xE97E,0xF8F7,
         };
 
-        private static ushort GenCrc16(uint[] codes, int count)
+        private static ushort GenCrc16(IReadOnlyList<uint> codes)
         {
+            // Omniconvert counts the words in a byte, so a cheat's checksum covers at most 256 words.
+            int count = Math.Min(codes.Count, 0x100);
             ushort ret = 0;
             for (int i = 0; i < count; i++)
             {
@@ -462,183 +473,224 @@ namespace CodeDesigner.Ps2.CheatEngine
             return ret;
         }
 
-        private static byte VerifyCode(uint[] codes, int count)
+        private static uint CheckNibble(IReadOnlyList<uint> codes)
         {
-            ushort crc = GenCrc16(codes, count);
-            return (byte)(((crc >> 12) ^ (crc >> 8) ^ (crc >> 4) ^ crc) & 0x0F);
+            ushort crc = GenCrc16(codes);
+            return (uint)(((crc >> 12) ^ (crc >> 8) ^ (crc >> 4) ^ crc) & 0x0F);
         }
 
         // -----------------------------------------------------------------------
-        // Batch decrypt / encrypt
+        // Cheats: checksum, verifier and the AR2 layer
         // -----------------------------------------------------------------------
 
-        /// <summary>
-        /// Decrypts a flat array of word pairs in-place and validates the CRC nibble.
-        /// Returns <c>false</c> if the CRC check fails.
-        /// </summary>
-        private static bool BatchDecrypt(uint[] words)
+        /// <summary>The AR2 key of the codes inside an AR MAX cheat.</summary>
+        public const uint Ar2Key = 0x04030209;
+
+        private static void DecryptLines(List<uint> words)
         {
-            int pairs = words.Length / 2;
             var tmp = new uint[2];
-            for (int i = 0; i < pairs; i++)
+            for (int i = 0; i + 1 < words.Count; i += 2)
             {
-                tmp[0] = words[i * 2];
-                tmp[1] = words[i * 2 + 1];
+                tmp[0] = words[i];
+                tmp[1] = words[i + 1];
                 DecryptCode(tmp);
-                words[i * 2]     = tmp[0];
-                words[i * 2 + 1] = tmp[1];
+                words[i] = tmp[0];
+                words[i + 1] = tmp[1];
+            }
+        }
+
+        private static void EncryptLines(List<uint> words)
+        {
+            var tmp = new uint[2];
+            for (int i = 0; i + 1 < words.Count; i += 2)
+            {
+                tmp[0] = words[i];
+                tmp[1] = words[i + 1];
+                EncryptCode(tmp);
+                words[i] = tmp[0];
+                words[i + 1] = tmp[1];
+            }
+        }
+
+        /// <summary>Reads bits from the code words, most significant first (getbitstring).</summary>
+        private sealed class BitReader
+        {
+            private readonly IReadOnlyList<uint> _code;
+            private int _word, _bit;
+
+            public BitReader(IReadOnlyList<uint> code, int word, int bit)
+            {
+                _code = code;
+                _word = word;
+                _bit = bit;
             }
 
-            // Verify CRC nibble embedded in the top 4 bits of the first word
-            uint savedTop = words[0];
-            words[0] &= 0x0FFFFFFF;
-            byte crc = VerifyCode(words, words.Length);
-            bool ok = ((savedTop >> 28) == crc);
-            words[0] = savedTop & 0x0FFFFFFF; // keep CRC stripped for callers
-            return ok;
+            public uint? Read(int len)
+            {
+                uint value = 0;
+                while (len-- > 0)
+                {
+                    if (_bit > 0x1F)
+                    {
+                        _bit = 0;
+                        _word++;
+                    }
+                    if (_word >= _code.Count) return null;
+                    value = (value << 1) | ((_code[_word] >> (0x1F - _bit)) & 1);
+                    _bit++;
+                }
+                return value;
+            }
+        }
+
+        private static readonly int[] ExpansionSizes = { 6, 10, 12, 19, 19, 8, 7, 32 };
+
+        /// <summary>How many lines the verifier takes (armReadVerifier); -1 when it runs past the cheat.</summary>
+        private static int VerifierLines(IReadOnlyList<uint> code)
+        {
+            var bits = new BitReader(code, 1, 8);
+            uint? term = bits.Read(1);
+            if (term == null) return -1;
+            int count = 1;
+            while (term == 0)
+            {
+                uint? sizeIndex = bits.Read(3);
+                if (sizeIndex == null) return -1;
+                count += 3;
+                int size = ExpansionSizes[sizeIndex.Value];
+                if (bits.Read(size) == null) return -1;
+                term = bits.Read(1);
+                if (term == null) return -1;
+                count += size + 1;
+            }
+            count -= 24;
+            int lines = 1;
+            while (count > 0)
+            {
+                lines++;
+                count -= 64;
+            }
+            return lines;
         }
 
         /// <summary>
-        /// Encrypts a flat array of word pairs in-place, embedding the CRC nibble.
-        /// Returns <c>false</c> if the top 4 bits of the first word are already non-zero.
+        /// Decrypts one cheat to standard codes: every line, the checksum, the verifier (left out),
+        /// the AR2 layer, then the code types.
         /// </summary>
-        private static bool BatchEncrypt(uint[] words)
+        private static List<uint> DecryptCheat(List<uint> words)
         {
-            if ((words[0] >> 28) != 0) return false;
-
-            words[0] |= (uint)(VerifyCode(words, words.Length) << 28);
-
-            int pairs = words.Length / 2;
-            var tmp = new uint[2];
-            for (int i = 0; i < pairs; i++)
-            {
-                tmp[0] = words[i * 2];
-                tmp[1] = words[i * 2 + 1];
-                EncryptCode(tmp);
-                words[i * 2]     = tmp[0];
-                words[i * 2 + 1] = tmp[1];
-            }
-            return true;
+            DecryptLines(words);
+            uint check = words[0] >> 28;
+            words[0] &= 0x0FFFFFFF;
+            if (check != CheckNibble(words))
+                throw new FormatException("AR MAX cheat checksum does not match; check the codes.");
+            int lines = VerifierLines(words);
+            if (lines < 0)
+                throw new FormatException("AR MAX cheat verifier runs past the cheat; check the codes.");
+            int start = Math.Min(lines * 2, words.Count);
+            var body = words.GetRange(start, words.Count - start).ConvertAll(ByteSwap);
+            body = ActionReplay2Converter.DecryptWords(body, Ar2Key);
+            return body.Count > 1 ? ArMaxTranslator.MaxToStd(body) : body;
         }
 
-        // -----------------------------------------------------------------------
-        // Regex for detecting ARMax code lines
-        // -----------------------------------------------------------------------
+        /// <summary>
+        /// A new verifier line: game id, a random code id, region, and whether the cheat holds a
+        /// master (enable) code (armMakeVerifier).
+        /// </summary>
+        private (uint, uint) MakeVerifier(IReadOnlyList<uint> code)
+        {
+            uint master = 0;
+            for (int j = 0; j < code.Count; j += 2)
+                if (code[j] >> 25 == 0x62) master = 1;
+            uint v0 = ((GameId & 0x1FFF) << 15) | ((uint)NextRandom() % 0x8000);
+            uint v1 = (((uint)NextRandom() % 0x10) << 28) | 0x00800000 | (master << 27) | ((Region & 3) << 24);
+            return (v0, v1);
+        }
 
-        private static readonly Regex ArMaxLine =
-            new Regex(@"^[0-9A-HJ-KM-NP-RT-Z]{4}-[0-9A-HJ-KM-NP-RT-Z]{4}-[0-9A-HJ-KM-NP-RT-Z]{5}$",
-                      RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private int NextRandom() => Random?.Invoke() ?? System.Random.Shared.Next(0x8000);
+
+        /// <summary>
+        /// Encrypts one cheat of standard codes: the code types, a new verifier, the AR2 layer, the
+        /// checksum, then every line.
+        /// </summary>
+        private List<uint> EncryptCheat(List<uint> code)
+        {
+            var max = code.Count > 1 ? ArMaxTranslator.StdToMax(code) : code;
+            var (v0, v1) = MakeVerifier(max);
+            // A new verifier has no expansion data (bit 23 ends it), so it takes one line.
+            var words = new List<uint> { v0, v1 };
+            words.AddRange(ActionReplay2Converter.EncryptWords(max, Ar2Key).ConvertAll(ByteSwap));
+            words[0] |= CheckNibble(words) << 28;
+            EncryptLines(words);
+            return words;
+        }
 
         // -----------------------------------------------------------------------
         // ICheatCodeConverter implementation
         // -----------------------------------------------------------------------
 
         /// <summary>
-        /// When <c>true</c>, enables the ARMax batch-block CRC mechanism used by real
-        /// ARMax cheat devices: a 4-bit CCITT-derived CRC is embedded in the top nibble
-        /// of the first decrypted word.  This limits the first code's value to having a
-        /// zero low nibble (<c>val &amp; 0xF == 0</c>) because those bits are overwritten.
-        /// <para>
-        /// Set to <c>false</c> (the default) to use plain per-pair DES encryption,
-        /// which round-trips any arbitrary address/value pair without data loss.
-        /// </para>
+        /// The game id (13 bits) <see cref="Encode"/> writes into the verifier. Defaults to
+        /// <c>0x1B00</c>, as Code Designer Studio's port.
         /// </summary>
-        public bool BlockMode { get; init; } = false;
+        public uint GameId { get; init; } = 0x1B00;
+
+        /// <summary>The region <see cref="Encode"/> writes into the verifier: 0 USA, 1 PAL, 2 Japan.</summary>
+        public uint Region { get; init; }
+
+        /// <summary>
+        /// The source of the verifier's random numbers (0–32767), for repeatable output; random when unset.
+        /// </summary>
+        public Func<int>? Random { get; init; }
 
         /// <inheritdoc/>
         public IReadOnlyList<RawCode> Decode(string input)
         {
-            var alphas = new List<string>();
+            var result = new List<RawCode>();
+            var cheat = new List<uint>();
+
+            void Flush()
+            {
+                if (cheat.Count == 0) return;
+                var codes = DecryptCheat(cheat);
+                for (int i = 0; i + 1 < codes.Count; i += 2)
+                    result.Add(new RawCode(codes[i], codes[i + 1]));
+                cheat = new List<uint>();
+            }
+
+            // A run of code lines is one cheat; any other line ends it.
             foreach (var rawLine in input.Split('\n'))
             {
                 var line = rawLine.Trim().ToUpperInvariant();
-                if (line.Length == 0 || line[0] == '#') continue;
-                if (IsArMaxLine(line))
-                    alphas.Add(RemoveDashes(line));
-            }
-
-            if (alphas.Count == 0)
-                return Array.Empty<RawCode>();
-
-            // Decode alpha strings to raw uint32 pairs
-            var words = new uint[alphas.Count * 2];
-            for (int i = 0; i < alphas.Count; i++)
-            {
-                if (!AlphaToBin(alphas[i], out uint w0, out uint w1))
-                    return Array.Empty<RawCode>(); // invalid character or bad parity
-                words[i * 2]     = w0;
-                words[i * 2 + 1] = w1;
-            }
-
-            if (BlockMode)
-            {
-                // Full ARMax block decrypt with CRC verification and stripping.
-                BatchDecrypt(words);
-            }
-            else
-            {
-                // Per-pair decrypt: no CRC layer, preserves all 64 bits.
-                var tmp = new uint[2];
-                for (int i = 0; i < alphas.Count; i++)
+                if (!IsArMaxLine(line))
                 {
-                    tmp[0] = words[i * 2];
-                    tmp[1] = words[i * 2 + 1];
-                    DecryptCode(tmp);
-                    words[i * 2]     = tmp[0];
-                    words[i * 2 + 1] = tmp[1];
+                    Flush();
+                    continue;
                 }
+                // The parity character is not checked, as Omniconvert does not.
+                AlphaToBin(RemoveDashes(line), out uint w0, out uint w1);
+                cheat.Add(w0);
+                cheat.Add(w1);
             }
-
-            // After DecryptCode: words[i*2] = byteswap(val), words[i*2+1] = byteswap(addr)
-            var result = new List<RawCode>(alphas.Count);
-            for (int i = 0; i < alphas.Count; i++)
-            {
-                uint addr = ByteSwap(words[i * 2 + 1]);
-                uint val  = ByteSwap(words[i * 2]);
-                result.Add(new RawCode(addr, val));
-            }
+            Flush();
             return result;
         }
 
         /// <inheritdoc/>
         public string Encode(IEnumerable<RawCode> codes)
         {
-            var list = new List<RawCode>(codes);
-            if (list.Count == 0) return string.Empty;
-
-            // Build word pairs in the pre-decryption layout:
-            //   words[i*2] = byteswap(val), words[i*2+1] = byteswap(addr)
-            var words = new uint[list.Count * 2];
-            for (int i = 0; i < list.Count; i++)
+            var words = new List<uint>();
+            foreach (var code in codes)
             {
-                words[i * 2]     = ByteSwap(list[i].Value);
-                words[i * 2 + 1] = ByteSwap(list[i].Address);
+                words.Add(code.Address);
+                words.Add(code.Value);
             }
+            if (words.Count == 0) return string.Empty;
 
-            if (BlockMode)
-            {
-                // Full ARMax block encrypt with CRC embedding.
-                // Note: requires (words[0] & 0xF0000000) == 0, i.e. (val & 0x0F) == 0.
-                words[0] &= 0x0FFFFFFF;   // clear top nibble to make room for CRC
-                BatchEncrypt(words);
-            }
-            else
-            {
-                // Per-pair encrypt: no CRC, round-trips any value losslessly.
-                var tmp = new uint[2];
-                for (int i = 0; i < list.Count; i++)
-                {
-                    tmp[0] = words[i * 2];
-                    tmp[1] = words[i * 2 + 1];
-                    EncryptCode(tmp);
-                    words[i * 2]     = tmp[0];
-                    words[i * 2 + 1] = tmp[1];
-                }
-            }
-
+            var encrypted = EncryptCheat(words);
             var sb = new StringBuilder();
-            for (int i = 0; i < list.Count; i++)
-                sb.AppendLine(BinToAlpha(words[i * 2], words[i * 2 + 1]));
+            for (int i = 0; i + 1 < encrypted.Count; i += 2)
+                sb.Append(BinToAlpha(encrypted[i], encrypted[i + 1])).Append('\n');
             return sb.ToString().TrimEnd();
         }
 
@@ -658,8 +710,8 @@ namespace CodeDesigner.Ps2.CheatEngine
         {
             if (s.Length != 15) return false;
             if (s[4] != '-' || s[9] != '-') return false;
-            foreach (char c in s)
-                if (c != '-' && Filter.IndexOf(c) < 0) return false;
+            for (int i = 0; i < s.Length; i++)
+                if (i != 4 && i != 9 && Filter.IndexOf(s[i]) < 0) return false;
             return true;
         }
     }

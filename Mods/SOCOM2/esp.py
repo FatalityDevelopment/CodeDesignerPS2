@@ -19,13 +19,19 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import environment  # noqa: E402  (Mods/environment.py: where the bridge is)
+
 MAILBOX = 0x000E0000
 HOOKS = ["0x002167C0", "0x00216DA8"]   # old hook site restored + current hook site, written last
 
 
 class Bridge:
     def __init__(self):
-        self.sock = socket.create_connection(("127.0.0.1", 8765), timeout=30)
+        try:
+            self.sock = socket.create_connection(environment.bridge_address(), timeout=30)
+        except OSError:
+            raise SystemExit(environment.bridge_help())
         self.f = self.sock.makefile("r", encoding="utf-8")
 
     def send(self, cmd):

@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using CodeDesigner.Ps2.IsoManager;
 
 namespace CodeDesigner.Ps2.Bridge.Services
@@ -18,11 +20,13 @@ namespace CodeDesigner.Ps2.Bridge.Services
             reg.Add(c => HandleIsoListFiles(c.IsoPath),                                   "ISO_LIST_FILES");
             reg.Add(c => HandleIsoReadFile(c.IsoPath, c.FilePath, c.OutputPath),          "ISO_READ_FILE");
             reg.Add(c => HandleIsoGetInfo(c.IsoPath),                                     "ISO_GET_INFO");
+            reg.Add(c => HandleListDiscElfs(c.IsoPath),                                   "LISTDISCELFS");
+            reg.Add(c => HandleRecompile(c.IsoPath, c.ElfName, c.OutputDirectory),        "RECOMPILE");
         }
 
         /// <summary>
         /// Open a disc-image stream from either a plain ISO/BIN path or a ZIP
-        /// archive. Mirrors the helper that lives in EmulatorControlHandlers.
+        /// archive.
         /// </summary>
         private static Stream OpenDiscStream(string path)
         {
@@ -188,6 +192,135 @@ namespace CodeDesigner.Ps2.Bridge.Services
             catch (Exception ex)
             {
                 return Responses.Error($"ISO_GET_INFO error: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// The boot ELF's file name from SYSTEM.CNF's BOOT2 line (<c>cdrom0:\SLUS_123.45;1</c>
+        /// gives <c>SLUS_123.45</c>), or null without one.
+        /// </summary>
+        private static string? BootElfName(Ps2IsoImage iso)
+        {
+            var cnfEntry = iso.FindFile("SYSTEM.CNF");
+            if (cnfEntry == null) return null;
+            string? rawBoot = SystemCnfParser.ParseBoot2(Encoding.Latin1.GetString(iso.ReadFile(cnfEntry.Value)));
+            if (rawBoot == null) return null;
+            int slash = rawBoot.LastIndexOfAny(new[] { '/', '\\' });
+            string name = slash >= 0 ? rawBoot[(slash + 1)..] : rawBoot;
+            int semi = name.IndexOf(';');
+            return semi >= 0 ? name[..semi] : name;
+        }
+
+        private static readonly Regex DiscIdPattern = new(@"^[A-Z]{4}_\d{3}\.\d{2}$", RegexOptions.IgnoreCase);
+
+        /// <summary>
+        /// LISTDISCELFS: the ELF and IRX files on a disc (and the disc-ID-named boot
+        /// executable), the boot ELF first, for the Recompile tab.
+        /// </summary>
+        private string HandleListDiscElfs(string? isoPath)
+        {
+            if (string.IsNullOrWhiteSpace(isoPath))
+                return Responses.Error("IsoPath is required.");
+            if (!File.Exists(isoPath))
+                return Responses.Error($"ISO file not found: {isoPath}");
+
+            try
+            {
+                using var stream = OpenDiscStream(isoPath);
+                var iso = new Ps2IsoImage();
+                iso.LoadFromStream(stream);
+                string? bootElfName = BootElfName(iso);
+
+                var elfFiles = new List<DiscElfEntry>();
+                foreach (var (discPath, entry) in iso.EnumerateFiles())
+                {
+                    int semi = entry.Name.IndexOf(';');
+                    string cleanName = semi >= 0 ? entry.Name[..semi] : entry.Name;
+                    string ext = Path.GetExtension(cleanName).ToUpperInvariant();
+                    if (ext != ".ELF" && ext != ".IRX" && !DiscIdPattern.IsMatch(cleanName)) continue;
+
+                    bool isBootElf = bootElfName != null &&
+                        cleanName.Equals(bootElfName, StringComparison.OrdinalIgnoreCase);
+                    elfFiles.Add(new DiscElfEntry { Path = discPath, Name = cleanName, Size = entry.Size, IsBootElf = isBootElf });
+                }
+
+                elfFiles.Sort((a, b) =>
+                {
+                    if (a.IsBootElf != b.IsBootElf) return a.IsBootElf ? -1 : 1;
+                    return string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+                });
+
+                return JsonSerializer.Serialize(new CommandResponse
+                {
+                    Success  = true,
+                    Message  = $"Found {elfFiles.Count} ELF/IRX file(s).",
+                    ElfFiles = elfFiles,
+                    BootElf  = bootElfName,
+                });
+            }
+            catch (Exception ex)
+            {
+                return Responses.Error($"LISTDISCELFS failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// RECOMPILE: statically recompiles an ELF from a disc (the boot ELF when none is
+        /// named) to C++ in <paramref name="outputDirectory"/> (default <c>recomp_out</c>).
+        /// </summary>
+        private string HandleRecompile(string? isoPath, string? elfName, string? outputDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(isoPath))
+                return Responses.Error("IsoPath is required.");
+            if (!File.Exists(isoPath))
+                return Responses.Error($"ISO file not found: {isoPath}");
+
+            try
+            {
+                using var stream = OpenDiscStream(isoPath);
+                var iso = new Ps2IsoImage();
+                iso.LoadFromStream(stream);
+
+                string resolvedElfName = elfName?.Trim() ?? string.Empty;
+                if (string.IsNullOrEmpty(resolvedElfName))
+                {
+                    if (iso.FindFile("SYSTEM.CNF") == null)
+                        return Responses.Error("SYSTEM.CNF not found on disc.");
+                    resolvedElfName = BootElfName(iso) ?? string.Empty;
+                    if (string.IsNullOrEmpty(resolvedElfName))
+                        return Responses.Error("BOOT2 entry not found in SYSTEM.CNF.");
+                }
+
+                var entry = iso.FindFile(resolvedElfName);
+                if (entry == null)
+                    return Responses.Error($"ELF not found on disc: {resolvedElfName}");
+
+                byte[] elfData = iso.ReadFile(entry.Value);
+                if (elfData.Length == 0)
+                    return Responses.Error($"ELF is empty: {resolvedElfName}");
+
+                string outDir = string.IsNullOrWhiteSpace(outputDirectory) ? "recomp_out" : outputDirectory;
+                var cfg = new CodeDesigner.Ps2.Recompiler.RecompilerConfig
+                {
+                    OutputDirectory  = outDir,
+                    SingleFileOutput = true,
+                    PatchSyscalls    = true,
+                    PatchCache       = true,
+                };
+                var result = new CodeDesigner.Ps2.Recompiler.Ps2StaticRecompiler(cfg).Recompile(elfData.AsSpan(), _ => { });
+
+                return JsonSerializer.Serialize(new CommandResponse
+                {
+                    Success       = true,
+                    Message       = $"Recompiled {result.Functions.Count} function(s) into {outDir}.",
+                    FunctionCount = result.Functions.Count,
+                    WrittenFiles  = result.WrittenFiles,
+                    BootElf       = resolvedElfName,
+                });
+            }
+            catch (Exception ex)
+            {
+                return Responses.Error($"RECOMPILE failed: {ex.Message}");
             }
         }
     }
