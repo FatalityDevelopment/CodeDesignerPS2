@@ -8,20 +8,23 @@ namespace CodeDesigner.Ps2.CheatEngine
     /// <summary>
     /// Converter for the <b>Action Replay 1 &amp; 2 / GameShark 2</b> PS2 cheat code format.
     /// <para>
-    /// AR2 codes are standard 8-digit hex pairs but the address and value words are each
-    /// encrypted with a byte-wise XOR/rotate cipher seeded by a <c>DEADFACE XXXXXXXX</c>
-    /// key line.  AR1 uses a fixed seed (<c>0x3D3D_3D3D</c>); AR2 reads the seed from the
-    /// first <c>DEADFACE</c> line in the input.
+    /// AR codes are standard 8-digit hex pairs whose address and value words are each encrypted
+    /// with a byte-wise cipher picked by a four-byte seed: the address uses seed bytes 0 and 1
+    /// (type, table index), the value bytes 2 and 3. AR1 always uses the seed <c>05100518</c>.
+    /// AR2 starts with <see cref="Key"/> (by default the AR1 seed), and a <c>DEADFACE XXXXXXXX</c>
+    /// code switches every code after it to the seed <c>XXXXXXXX</c>. When encoding, AR2 puts
+    /// <c>DEADFACE</c> <see cref="Key"/> (encrypted with the AR1 seed) before a list that holds an
+    /// enable code (types <c>8</c> and <c>F</c>), as Omniconvert does.
     /// </para>
     /// <para>
-    /// Ported to C# from <c>ar2.c</c> in the Omniconvert project
-    /// (Copyright © 2003–2008 misfire, Pyriel; GPL v2).
+    /// Ported to C# from <c>ar2.c</c> and <c>omniconvert.c</c> in the Omniconvert project
+    /// (Copyright © 2003–2008 misfire, Pyriel; GPL v2 or later).
     /// </para>
     /// </summary>
     public sealed class ActionReplay2Converter : ICheatCodeConverter
     {
-        // AR1 uses this fixed seed (DEADFACE 3D3D3D3D in the original tool)
-        private const uint Ar1Seed = 0x3D3D3D3D;
+        /// <summary>The fixed AR1 seed, and the AR2 key until a <c>DEADFACE</c> code changes it.</summary>
+        public const uint Ar1Seed = 0x05100518;
 
         // Marker address that introduces a new encryption seed
         private const uint DeadFaceAddr = 0xDEADFACE;
@@ -199,21 +202,73 @@ namespace CodeDesigner.Ps2.CheatEngine
         // -----------------------------------------------------------------------
 
         /// <summary>
-        /// Whether to operate in AR1 mode (fixed seed) rather than AR2 mode
-        /// (seed from DEADFACE line).  Defaults to <c>false</c> (AR2).
+        /// Whether to operate in AR1 mode (the fixed AR1 seed, no <c>DEADFACE</c> codes) rather
+        /// than AR2 mode. Defaults to <c>false</c> (AR2).
         /// </summary>
         public bool UseAr1Seed { get; init; } = false;
+
+        /// <summary>
+        /// AR2 only: the seed a list starts with when decoding, and the key that encoding writes
+        /// into its <c>DEADFACE</c> code (Omniconvert's "AR2 key"). Defaults to <see cref="Ar1Seed"/>.
+        /// </summary>
+        public uint Key { get; init; } = Ar1Seed;
+
+        private static (uint, uint) Encrypt(uint addr, uint val, byte[] seed) =>
+            (Ar2Encrypt(addr, seed[0], seed[1]), Ar2Encrypt(val, seed[2], seed[3]));
+
+        /// <summary>
+        /// Omniconvert's <c>ar2BatchDecryptArr</c>: decrypts address/value word pairs starting from
+        /// <paramref name="seed"/>; a <c>DEADFACE</c> pair changes the seed and is removed.
+        /// </summary>
+        internal static List<uint> DecryptWords(IReadOnlyList<uint> words, uint seed)
+        {
+            byte[] s = SeedToBytes(seed);
+            var output = new List<uint>(words.Count);
+            for (int i = 0; i + 1 < words.Count; i += 2)
+            {
+                uint addr = Ar2Decrypt(words[i], s[0], s[1]);
+                uint val = Ar2Decrypt(words[i + 1], s[2], s[3]);
+                if (addr == DeadFaceAddr)
+                {
+                    s = SeedToBytes(val);
+                    continue;
+                }
+                output.Add(addr);
+                output.Add(val);
+            }
+            return output;
+        }
+
+        /// <summary>
+        /// Omniconvert's <c>ar2BatchEncryptArr</c>: encrypts address/value word pairs starting from
+        /// <paramref name="seed"/>; a <c>DEADFACE</c> pair is kept and changes the seed after it
+        /// (unless its value is <c>FFFFFFFF</c>).
+        /// </summary>
+        internal static List<uint> EncryptWords(IReadOnlyList<uint> words, uint seed)
+        {
+            byte[] s = SeedToBytes(seed);
+            uint next = 0xFFFFFFFF;
+            var output = new List<uint>(words.Count);
+            for (int i = 0; i + 1 < words.Count; i += 2)
+            {
+                if (words[i] == DeadFaceAddr) next = words[i + 1];
+                var (addr, val) = Encrypt(words[i], words[i + 1], s);
+                output.Add(addr);
+                output.Add(val);
+                if (next != 0xFFFFFFFF) s = SeedToBytes(next);
+            }
+            return output;
+        }
 
         /// <inheritdoc/>
         public IReadOnlyList<RawCode> Decode(string input)
         {
-            byte[] seed = SeedToBytes(UseAr1Seed ? Ar1Seed : 0xFFFFFFFF);
+            byte[] seed = SeedToBytes(UseAr1Seed ? Ar1Seed : Key);
             var result  = new List<RawCode>();
 
             foreach (var rawLine in input.Split('\n'))
             {
-                var line = rawLine.Trim();
-                var m = HexPair.Match(line);
+                var m = HexPair.Match(rawLine.Trim());
                 if (!m.Success) continue;
 
                 uint addrWord = Convert.ToUInt32(m.Groups[1].Value, 16);
@@ -222,9 +277,9 @@ namespace CodeDesigner.Ps2.CheatEngine
                 uint decAddr = Ar2Decrypt(addrWord, seed[0], seed[1]);
                 uint decVal  = Ar2Decrypt(valWord,  seed[2], seed[3]);
 
-                if (decAddr == DeadFaceAddr)
+                if (!UseAr1Seed && decAddr == DeadFaceAddr)
                 {
-                    // DEADFACE: update the running seed for subsequent lines
+                    // DEADFACE: the seed of every code after it
                     seed = SeedToBytes(decVal);
                     continue;
                 }
@@ -237,24 +292,39 @@ namespace CodeDesigner.Ps2.CheatEngine
         /// <inheritdoc/>
         public string Encode(IEnumerable<RawCode> codes)
         {
-            byte[] seed = SeedToBytes(UseAr1Seed ? Ar1Seed : 0xFFFFFFFF);
+            var list = new List<RawCode>(codes);
+            byte[] seed = SeedToBytes(UseAr1Seed ? Ar1Seed : Key);
             var sb = new StringBuilder();
 
-            // Emit the DEADFACE key line (only in AR2 mode with the default seed)
-            if (!UseAr1Seed)
+            if (!UseAr1Seed && NeedsKeyCode(list))
             {
-                uint encDead = Ar2Encrypt(DeadFaceAddr, seed[0], seed[1]);
-                uint encSeed = Ar2Encrypt(0xFFFFFFFF,   seed[2], seed[3]);
-                sb.AppendLine($"{encDead:X8} {encSeed:X8}");
+                // The key code itself is encrypted with the AR1 seed; the codes after it with the key.
+                var (encDead, encKey) = Encrypt(DeadFaceAddr, Key, SeedToBytes(Ar1Seed));
+                sb.Append($"{encDead:X8} {encKey:X8}\n");
             }
 
-            foreach (var code in codes)
+            foreach (var code in list)
             {
-                uint encAddr = Ar2Encrypt(code.Address, seed[0], seed[1]);
-                uint encVal  = Ar2Encrypt(code.Value,   seed[2], seed[3]);
-                sb.AppendLine($"{encAddr:X8} {encVal:X8}");
+                var (encAddr, encVal) = Encrypt(code.Address, code.Value, seed);
+                sb.Append($"{encAddr:X8} {encVal:X8}\n");
+                if (!UseAr1Seed && code.Address == DeadFaceAddr) seed = SeedToBytes(code.Value);
             }
             return sb.ToString().TrimEnd();
+        }
+
+        /// <summary>
+        /// Omniconvert's <c>ar2AddKeyCode</c>: a list needs a <c>DEADFACE</c> key code when it holds an
+        /// enable code (type <c>8</c> or <c>F</c>) before any <c>DEADFACE</c> code of its own.
+        /// </summary>
+        private static bool NeedsKeyCode(List<RawCode> codes)
+        {
+            foreach (var code in codes)
+            {
+                if (code.Address == DeadFaceAddr) return false;
+                uint type = code.Address >> 28;
+                if (type == 0xF || type == 0x8) return true;
+            }
+            return false;
         }
     }
 }

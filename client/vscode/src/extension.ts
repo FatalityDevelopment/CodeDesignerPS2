@@ -15,6 +15,9 @@ import { ZipperWorkbenchProvider } from './providers/zipperWorkbench/zipperWorkb
 import { ANIMATION_EDITOR_PAGE, MAP_EDITOR_PAGE, ModelEditorProvider } from './providers/modelEditor/modelEditorProvider';
 import { WelcomeProvider, WelcomeDataDelegate } from './providers/welcome/welcomeProvider';
 import { SocketClient } from './socketClient';
+import { Ps2DebugClient, DEFAULT_PS2DEBUG_ADDRESS } from './ps2debug/ps2DebugClient';
+import type { DirectChain } from './ps2debug/directEmulator';
+import { openLaunchSettings } from './ps2debug/launchConfig';
 import { registerWebviewDevReload } from './utils/devReload';
 
 let socketClient: SocketClient | null = null;
@@ -122,6 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
 			'codedesigner.toggleEmulatorConnection',
 			() => disasmPanelProvider.toggleConnectionFromCommand(),
 		),
+		vscode.commands.registerCommand('codedesigner.openPs2EmulatorSettings', () => openLaunchSettings()),
 	);
 
 	// Register custom editor for PS2 binary files (.elf, .bin, .raw).
@@ -176,15 +180,21 @@ export function activate(context: vscode.ExtensionContext) {
 
 	// Register socket event handlers
 	socketClient.onConnected(() => {
-		outputChannel.info('Connected to C# server');
-		vscode.window.showInformationMessage('Connected to C# server');
+		const what = socketClient?.isBridgeConnected() ? 'C# server' : 'Ps2Emulator';
+		outputChannel.info(`Connected to ${what}`);
+		vscode.window.showInformationMessage(`Connected to ${what}`);
 		// Auto-open all live memory views (reuses existing panels if already open)
 		disasmPanelProvider.onSocketConnected();
 	});
 
 	socketClient.onDisconnected(() => {
-		outputChannel.warn('Disconnected from C# server');
-		vscode.window.showWarningMessage('Disconnected from C# server');
+		if (socketClient?.isDirect()) {
+			// The Bridge went away; the directly connected emulator is still up.
+			outputChannel.warn('Disconnected from C# server (Ps2Emulator is still connected)');
+			return;
+		}
+		outputChannel.warn('Disconnected from server');
+		vscode.window.showWarningMessage('Disconnected from server');
 		// (Structs panel disabled — pointerManagerProvider.setServerStructs([]) not needed)
 		// Update the sidebar status bar to STOPPED so the user knows the
 		// connection dropped (covers server crashes / unexpected disconnects).
@@ -204,6 +214,205 @@ export function activate(context: vscode.ExtensionContext) {
 		socketClient?.disconnect();
 		vscode.window.showInformationMessage('Disconnected from C# server');
 	});
+
+	// Ps2Emulator's debug server, connected directly: live memory, registers,
+	// stepping, breakpoints and disassembly go to it instead of the Bridge.
+	// EE and IOP console text from a directly connected Ps2Emulator.
+	const ps2ConsoleChannel = vscode.window.createOutputChannel('Ps2Emulator Console');
+	context.subscriptions.push(ps2ConsoleChannel);
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.connectPs2Emulator', async () => {
+		const client = socketClient;
+		if (!client) {
+			return;
+		}
+		const address = vscode.workspace.getConfiguration('codedesigner')
+			.get<string>('ps2Emulator.debugServer', DEFAULT_PS2DEBUG_ADDRESS);
+		try {
+			const emulator = await Ps2DebugClient.connect(address, {
+				onPaused: pause => {
+					outputChannel.info(`Ps2Emulator paused (${pause.reason}) at 0x${pause.pc.toString(16).padStart(8, '0')}`
+						+ (pause.error ? `: ${pause.error}` : ''));
+					disasmPanelProvider.notifyPauseState(true);
+				},
+				onResumed: () => disasmPanelProvider.notifyPauseState(false),
+				onClosed: () => {
+					outputChannel.warn(`Ps2Emulator debug server at ${address} closed the connection`);
+					client.detachDirect();
+				},
+			});
+			emulator.console((_source, text) => ps2ConsoleChannel.append(text));
+			client.attachDirect(emulator);
+			outputChannel.info(`Connected to Ps2Emulator at ${address}`);
+		} catch (error) {
+			vscode.window.showErrorMessage(`Failed to connect to Ps2Emulator: ${(error as Error).message}`);
+		}
+	}));
+
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.disconnectPs2Emulator', () => {
+		socketClient?.detachDirect();
+	}));
+
+	// Pointer chains to a value, found in Ps2Emulator (memory never leaves it).
+	let lastChains: DirectChain[] = [];
+	const chainText = (c: DirectChain) =>
+		`${c.base.toString(16).padStart(8, '0')} ${c.offsets.map(o => `+${o.toString(16)}`).join(' ')}`;
+	const parseAddress = (text: string) => {
+		const t = text.trim().replace(/^0x/i, '');
+		return /^[0-9a-f]{1,8}$/i.test(t) ? parseInt(t, 16) >>> 0 : undefined;
+	};
+	const pickChain = async (chains: DirectChain[], title: string) => {
+		const picked = await vscode.window.showQuickPick(chains.map(c => ({
+			label: chainText(c),
+			description: `${c.offsets.length} pointer${c.offsets.length === 1 ? '' : 's'}`
+				+ (c.leadsTo !== undefined ? ` → ${c.leadsTo.toString(16).padStart(8, '0')}` : ''),
+		})), { title, placeHolder: 'Pick a chain to copy it' });
+		if (picked) {
+			await vscode.env.clipboard.writeText(picked.label);
+			vscode.window.setStatusBarMessage(`Copied ${picked.label}`, 3000);
+		}
+	};
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.findPs2Pointers', async () => {
+		const direct = socketClient?.getDirect();
+		if (!direct) {
+			vscode.window.showErrorMessage('Connect to Ps2Emulator first (CodeDesigner: Connect to Ps2Emulator).');
+			return;
+		}
+		const target = await vscode.window.showInputBox({ title: 'Find pointers to', prompt: 'EE address of the value (hex)' });
+		const address = target === undefined ? undefined : parseAddress(target);
+		if (address === undefined) { return; }
+		const bases = await vscode.window.showInputBox({
+			title: 'Chains start in',
+			prompt: 'Base range, hex start-end (empty: 0x100000 to the end of RAM). Static game data makes the best bases.',
+		});
+		if (bases === undefined) { return; }
+		const [from, to] = bases.split('-').map(parseAddress);
+		try {
+			const found = await direct.findPointers(address, 4, 0x1000, from ?? 0, to ?? 0, 1000);
+			lastChains = found.chains;
+			if (found.chains.length === 0) {
+				vscode.window.showInformationMessage(`No pointer chains to ${address.toString(16)} (${found.millis} ms).`);
+				return;
+			}
+			await pickChain(found.chains, `${found.chains.length}${found.limited ? '+' : ''} chains to ${address.toString(16)} (${found.millis} ms)`);
+		} catch (error) {
+			vscode.window.showErrorMessage(`Pointer scan failed: ${(error as Error).message}`);
+		}
+	}));
+	// Traces in Ps2Emulator: who writes an address, and what code runs.
+	const hex8 = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+	const waitForTrace = async (direct: NonNullable<ReturnType<NonNullable<typeof socketClient>['getDirect']>>, id: number) => {
+		for (;;) {
+			const info = await direct.traceStatus(id);
+			if (!info.running) { return info; }
+			await new Promise(r => setTimeout(r, 200));
+		}
+	};
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.ps2WhoWrites', async () => {
+		const direct = socketClient?.getDirect();
+		if (!direct) {
+			vscode.window.showErrorMessage('Connect to Ps2Emulator first (CodeDesigner: Connect to Ps2Emulator).');
+			return;
+		}
+		const target = await vscode.window.showInputBox({ title: 'Who writes', prompt: 'EE address (hex); 4 bytes are watched' });
+		const address = target === undefined ? undefined : parseAddress(target);
+		if (address === undefined) { return; }
+		const seconds = await vscode.window.showInputBox({ title: 'For how long', prompt: 'Seconds of game time', value: '1' });
+		const fields = Math.max(1, Math.round(Number(seconds ?? '1') * 60));
+		try {
+			const trace = await vscode.window.withProgress(
+				{ location: vscode.ProgressLocation.Notification, title: `Tracing writes to ${hex8(address)} (the game runs slower meanwhile)` },
+				async () => {
+					const started = await direct.startTrace({ writes: [{ address, length: 4 }], fields, limit: 100_000 });
+					return waitForTrace(direct, started.id);
+				});
+			const { records } = await direct.traceRecords(trace.id, 0, 100_000);
+			await direct.dropTrace(trace.id);
+			const writers = new Map<number, { count: number; last: number }>();
+			for (const r of records) {
+				if (r.kind === 'access' && r.write) {
+					const w = writers.get(r.pc) ?? { count: 0, last: 0 };
+					writers.set(r.pc, { count: w.count + 1, last: r.value });
+				}
+			}
+			if (writers.size === 0) {
+				vscode.window.showInformationMessage(`Nothing wrote ${hex8(address)} in ${fields} fields.`);
+				return;
+			}
+			const picked = await vscode.window.showQuickPick([...writers.entries()].sort((a, b) => b[1].count - a[1].count).map(([pc, w]) => ({
+				label: hex8(pc), description: `${w.count} write${w.count === 1 ? '' : 's'}, last 0x${w.last.toString(16)}`,
+			})), { title: `Instructions that wrote ${hex8(address)}`, placeHolder: 'Pick one to copy its address' });
+			if (picked) { await vscode.env.clipboard.writeText(picked.label); }
+		} catch (error) {
+			vscode.window.showErrorMessage(`Trace failed: ${(error as Error).message}`);
+		}
+	}));
+	let coverageTrace: number | undefined;
+	let previousCoverage: number | undefined;
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.ps2StartCoverage', async () => {
+		const direct = socketClient?.getDirect();
+		if (!direct) {
+			vscode.window.showErrorMessage('Connect to Ps2Emulator first (CodeDesigner: Connect to Ps2Emulator).');
+			return;
+		}
+		try {
+			if (coverageTrace !== undefined) { await direct.stopTrace(coverageTrace); }
+			coverageTrace = (await direct.startTrace({ coverage: true, limit: 1 })).id;
+			vscode.window.showInformationMessage('Recording which code runs (the game runs slower meanwhile). Stop with "Stop Coverage".');
+		} catch (error) {
+			vscode.window.showErrorMessage(`Trace failed: ${(error as Error).message}`);
+		}
+	}));
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.ps2StopCoverage', async () => {
+		const direct = socketClient?.getDirect();
+		if (!direct || coverageTrace === undefined) {
+			vscode.window.showErrorMessage('Start a coverage recording first.');
+			return;
+		}
+		try {
+			const id = coverageTrace;
+			coverageTrace = undefined;
+			const info = await direct.stopTrace(id);
+			const baseline = previousCoverage;
+			const result = await direct.coverage(id, baseline);
+			if (baseline !== undefined) { await direct.dropTrace(baseline).catch(() => { /* already gone */ }); }
+			previousCoverage = id;
+			const instructions = result.ranges.reduce((sum, [, len]) => sum + len / 4, 0);
+			const what = baseline === undefined
+				? `${info.covered} instructions ran`
+				: `${instructions} instructions ran that did not the time before`;
+			const picked = await vscode.window.showQuickPick(result.functions.map(f => ({ label: hex8(f) })), {
+				title: `${what}; ${result.functions.length} indexed functions start in them`,
+				placeHolder: result.functions.length ? 'Pick a function to copy its address' : 'Build the code index to see functions',
+			});
+			if (picked) { await vscode.env.clipboard.writeText(picked.label); }
+		} catch (error) {
+			vscode.window.showErrorMessage(`Coverage failed: ${(error as Error).message}`);
+		}
+	}));
+	context.subscriptions.push(vscode.commands.registerCommand('codedesigner.checkPs2Pointers', async () => {
+		const direct = socketClient?.getDirect();
+		if (!direct || lastChains.length === 0) {
+			vscode.window.showErrorMessage('Find pointers in Ps2Emulator first.');
+			return;
+		}
+		const target = await vscode.window.showInputBox({
+			title: 'Check pointer chains',
+			prompt: 'Where the value is now (hex); empty to see where every chain leads',
+		});
+		if (target === undefined) { return; }
+		const address = target.trim() ? parseAddress(target) : undefined;
+		try {
+			const kept = await direct.checkPointers(lastChains, address);
+			if (address !== undefined) { lastChains = kept; }
+			if (kept.length === 0) {
+				vscode.window.showInformationMessage('No chain leads there now.');
+				return;
+			}
+			await pickChain(kept, `${kept.length} chains`);
+		} catch (error) {
+			vscode.window.showErrorMessage(`Pointer check failed: ${(error as Error).message}`);
+		}
+	}));
 
 	const sendMessageCommand = vscode.commands.registerCommand('codedesigner.sendMessage', async () => {
 		const message = await vscode.window.showInputBox({
@@ -338,7 +547,7 @@ export function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(openElfFileCommand);
 
 	// ── GS frame viewer ───────────────────────────────────────────────────────
-	// Live PCSX2 display surfaced inside VS Code via the bridge's binary fan-out
+	// Ps2Emulator's display surfaced inside VS Code (its frame stream);
 	// socket on port 8766. Decoupled from the JSON command channel (port 8765)
 	// so 60fps frame traffic never backs up command/response.
 	const gsViewerProvider = new GsViewerProvider(context.extensionUri, socketClient);
@@ -357,7 +566,7 @@ export function activate(context: vscode.ExtensionContext) {
 	);
 	context.subscriptions.push(openAgentActivityCommand);
 
-	// Save a PCSX2 screenshot — surfaced as a command so the GS frame viewer's
+	// Save Ps2Emulator's displayed frame as a PNG — a command so the GS frame viewer's
 	// in-webview Screenshot button can trigger it without a panel round-trip.
 	const saveScreenshotCommand = vscode.commands.registerCommand(
 		'codedesigner.saveScreenshot',
@@ -367,7 +576,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	// Controller (virtual PS2 controller)
 	// Standalone webview that builds GameShark joker codes from a canvas-rendered
-	// controller, mirrors live pad state via PINE, and can drive PCSX2 pad input.
+	// controller, mirrors live pad state, and can drive Ps2Emulator's pad input.
 	const jokerMakerProvider = new JokerMakerProvider(context.extensionUri, socketClient);
 	const openJokerMakerCommand = vscode.commands.registerCommand(
 		'codedesigner.openJokerMaker',

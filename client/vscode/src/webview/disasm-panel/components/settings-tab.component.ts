@@ -9,7 +9,7 @@ import {
   signal,
   viewChild,
 } from '@angular/core';
-import { EmuOption, SnapshotEntry, NavHistoryEntry, RecentLabelEntry, NetworkStatus, AgentSummary, OrchestrationSummary } from '../types';
+import { LaunchSummary, LaunchSummaryFile, SnapshotEntry, NavHistoryEntry, RecentLabelEntry, NetworkStatus, AgentSummary, OrchestrationSummary } from '../types';
 import { IconComponent } from '../../shared/icon.component';
 import { McpMemoryOverlayComponent } from './mcp-memory-overlay.component';
 import type { McpMemoryEntry, McpMemoryListResult, McpMemoryActionResult } from './mcp-memory-overlay.component';
@@ -34,7 +34,7 @@ const NET_POLL_MS = 30000;
  * SettingsTabComponent - Emulator settings tab content.
  *
  * Organised as collapsible accordion sections:
- *  - Connection (default open): PCSX2/BIOS/Game selectors + Connect
+ *  - Connection (default open): the launch settings (codedesigner.ps2Emulator.*) + Run
  *  - Actions (default collapsed): Run, Restart, Import, Snapshot, Screenshot
  *  - Network (default collapsed): Start Servers, Packets, Config, Debug
  *  - Snapshots (default open): scrollable snapshot list with show-more toggle
@@ -67,53 +67,39 @@ const NET_POLL_MS = 30000;
         @if (connOpen()) {
           <div class="acc-body">
 
-            <div class="row">
-              <select id="emulatorSelect"
-                      (change)="emulatorChange.emit($any($event.target).value)">
-                <option value="" [selected]="!selectedEmulator()">Select emulator...</option>
-                @for (e of emulators(); track e.value) {
-                  <option [value]="e.value" [selected]="e.value === selectedEmulator()">{{e.label}}</option>
-                }
-              </select>
-              <button class="browse-btn" (click)="browseEmulatorClick.emit()"
-                      title="Browse for emulator executable">…</button>
-            </div>
-
-
-            <div class="row">
-              <select id="biosSelect"
-                      (change)="biosChange.emit($any($event.target).value)">
-                <option value="" [selected]="!selectedBios()">Select BIOS...</option>
-                @for (b of biosOptions(); track b.value) {
-                  <option [value]="b.value" [selected]="b.value === selectedBios()">{{b.label}}</option>
-                }
-              </select>
-              <button class="browse-btn" (click)="browseBiosClick.emit()"
-                      title="Browse for PS2 BIOS file">…</button>
-            </div>
-
-            <div class="row">
-              <select id="gameSelect"
-                      (change)="gameChange.emit($any($event.target).value)">
-                <option value="" [selected]="!selectedGame()">Select Game...</option>
-                @for (g of gameOptions(); track g.value) {
-                  <option [value]="g.value" [selected]="g.value === selectedGame()">{{g.label}}</option>
-                }
-              </select>
-              <button class="browse-btn" (click)="browseGameClick.emit()"
-                      title="Browse for ISO, BIN, or ZIP disc image">…</button>
-            </div>
+            <!-- The launch settings (codedesigner.ps2Emulator.*): edited in Settings, or a file picked with … -->
+            @for (f of launch().files; track f.key) {
+              <div class="row launch-row">
+                <span class="launch-label">{{ launchLabels[f.key] }}</span>
+                <span class="launch-value"
+                      [class.launch-unset]="!f.value"
+                      [class.launch-missing]="!!f.value && !f.exists"
+                      [title]="f.value ? (f.exists ? f.value : f.value + ' (not found)') : 'Not set: codedesigner.ps2Emulator.' + f.key">
+                  {{ f.value ? fileName(f.value) : unsetText[f.key] }}
+                </span>
+                <button class="browse-btn" (click)="browseLaunchPath.emit(f.key)"
+                        [title]="'Pick a file for codedesigner.ps2Emulator.' + f.key">…</button>
+              </div>
+            }
+            <div class="launch-options" [title]="launch().options">{{ launch().options }}</div>
+            @if (launch().problem) {
+              <div class="list-error">{{ launch().problem }}</div>
+            }
 
             <div class="row run-row">
-              <button id="runBtn" class="run-btn" (click)="runPcsx2Click.emit()"
-                      [disabled]="!hasSelectedEmulator()"
-                      title="Launch the emulator and attach the debugger">
+              <button id="runBtn" class="run-btn" (click)="runClick.emit()"
+                      [disabled]="!!launch().problem"
+                      title="Launch Ps2Emulator as the codedesigner.ps2Emulator settings say, and attach the debugger">
                 <app-icon name="play" [size]="13" /><span>Run</span>
               </button>
               <button id="killEmulatorBtn" class="kill-btn" (click)="killEmulatorClick.emit()"
                       [disabled]="!emulatorProcessRunning()"
-                      title="Kill the running emulator process">
+                      title="Close Ps2Emulator">
                 <app-icon name="x" [size]="13" /><span>Kill</span>
+              </button>
+              <button class="kill-btn launch-settings-btn" (click)="openLaunchSettingsClick.emit()"
+                      title="Edit how Ps2Emulator is launched: every ps2 option (Settings → codedesigner.ps2Emulator)">
+                <app-icon name="settings" [size]="13" /><span>Settings</span>
               </button>
             </div>
 
@@ -140,19 +126,14 @@ const NET_POLL_MS = 30000;
                 <app-icon name="upload" [size]="14" /><span>Import</span>
               </button>
 
-              @if (!isPcsx2Selected()) {
-                <button id="snapshotBtn" (click)="snapshotClick.emit()" [disabled]="!isConnected()">
-                  <app-icon name="camera" [size]="14" /><span>Snapshot</span>
-                </button>
-              } @else {
-                <button id="snapshotPcsx2Btn" (click)="snapshotPcsx2Click.emit()" [disabled]="!isConnected()">
-                  <app-icon name="camera" [size]="14" /><span>Snapshot</span>
-                </button>
-                <button id="previewBtn" (click)="previewClick.emit()"
-                        title="Open the live emulator display inside VS Code (requires GSStreamServer support)">
-                  <app-icon name="monitor" [size]="14" /><span>Preview</span>
-                </button>
-              }
+              <button id="snapshotBtn" (click)="snapshotClick.emit()" [disabled]="!isConnected()"
+                      title="Save Ps2Emulator's memory (and the displayed frame) as a snapshot">
+                <app-icon name="camera" [size]="14" /><span>Snapshot</span>
+              </button>
+              <button id="previewBtn" (click)="previewClick.emit()"
+                      title="Open Ps2Emulator's display inside VS Code">
+                <app-icon name="monitor" [size]="14" /><span>Preview</span>
+              </button>
 
               <button id="docsBtn" (click)="docsClick.emit()">
                 <app-icon name="bookopen" [size]="14" /><span>Docs</span>
@@ -666,12 +647,8 @@ export class SettingsTabComponent implements OnDestroy {
 
   // ── Inputs ──────────────────────────────────────────────────────────────────
 
-  readonly emulators      = input<EmuOption[]>([]);
-  readonly biosOptions    = input<EmuOption[]>([]);
-  readonly gameOptions    = input<EmuOption[]>([]);
-  readonly selectedEmulator = input('');
-  readonly selectedBios   = input('');
-  readonly selectedGame   = input('');
+  /** The launch settings, as the provider summarises them. */
+  readonly launch         = input<LaunchSummary>({ files: [], options: '', problem: '' });
   readonly isConnected    = input(false);
   readonly emulatorProcessRunning = input(false);
   readonly snapshots      = input<SnapshotEntry[]>([]);
@@ -689,22 +666,19 @@ export class SettingsTabComponent implements OnDestroy {
   // ── Outputs (emulator settings) ─────────────────────────────────────────────
 
   readonly connectClick       = output<void>();
-  readonly runPcsx2Click      = output<void>();
+  readonly runClick           = output<void>();
   readonly killEmulatorClick  = output<void>();
   readonly startNetworkClick  = output<void>();
   readonly restartClick       = output<void>();
   readonly snapshotClick      = output<void>();
-  readonly snapshotPcsx2Click = output<void>();
   readonly previewClick        = output<void>();
   readonly docsClick           = output<void>();
   readonly archiveDocsClick    = output<void>();
   readonly importBinClick     = output<void>();
-  readonly emulatorChange     = output<string>();
-  readonly biosChange         = output<string>();
-  readonly gameChange         = output<string>();
-  readonly browseEmulatorClick = output<void>();
-  readonly browseBiosClick    = output<void>();
-  readonly browseGameClick    = output<void>();
+  /** Pick a file for one launch setting. */
+  readonly browseLaunchPath   = output<LaunchSummaryFile['key']>();
+  /** Open Settings on the launch settings. */
+  readonly openLaunchSettingsClick = output<void>();
   readonly openSnapshotClick  = output<SnapshotEntry>();
   readonly reloadSnapshotClick = output<SnapshotEntry>();
   readonly openAiConfigClick  = output<void>();
@@ -792,17 +766,23 @@ export class SettingsTabComponent implements OnDestroy {
     return this.labelShowAll() ? l : l.slice(0, LIST_PREVIEW);
   });
 
-  // ── Emulator selection ───────────────────────────────────────────────────────
+  // ── Launch settings ──────────────────────────────────────────────────────────
 
-  /** True when an external emulator is explicitly selected in the dropdown. */
-  readonly hasSelectedEmulator = computed(() =>
-    !!(this.selectedEmulator() ?? '').trim()
-  );
+  /** Row labels for the file launch settings. */
+  readonly launchLabels: Record<LaunchSummaryFile['key'], string> = {
+    path: 'Emulator', bios: 'BIOS', nvram: 'NVRAM', disc: 'Disc', elf: 'ELF',
+  };
 
-  /** True when a PCSX2-named emulator is explicitly selected in the dropdown. */
-  readonly isPcsx2Selected = computed(() =>
-    (this.selectedEmulator() ?? '').toLowerCase().includes('pcsx2')
-  );
+  /** What an unset file launch setting means. */
+  readonly unsetText: Record<LaunchSummaryFile['key'], string> = {
+    path: 'not set', bios: 'not set', nvram: 'created with defaults', disc: 'none', elf: 'none (boots the BIOS)',
+  };
+
+  /** The file name of a path, for the summary rows (the full path is the tooltip). */
+  fileName(p: string): string {
+    return p.split(/[\\/]/).pop() || p;
+  }
+
 
   // ── History / Recent Labels / Network section toggles ───────────────────────
 

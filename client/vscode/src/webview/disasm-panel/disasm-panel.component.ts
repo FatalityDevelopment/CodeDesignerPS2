@@ -8,7 +8,7 @@ import {
   RecompileTabComponent,
 } from './components';
 import type { McpMemoryEntry, McpMemoryListResult, McpMemoryActionResult } from './components';
-import { EmuOption, SnapshotEntry, NavHistoryEntry, RecentLabelEntry, NetworkStatus, AgentSummary, OrchestrationSummary } from './types';
+import { LaunchSummary, LaunchSummaryFile, SnapshotEntry, NavHistoryEntry, RecentLabelEntry, NetworkStatus, AgentSummary, OrchestrationSummary } from './types';
 import { IconComponent } from '../shared/icon.component';
 import './disasm-panel.css';
 
@@ -42,48 +42,21 @@ interface UpdateSnapshotsMsg {
   gameName?: string;
 }
 
-/** Message sent by the provider after an ISO file-picker dialog. */
-interface BrowseGameResultMsg {
-  command: 'browseGameResult';
-  filePath: string;
-  gameOptions?: EmuOption[];
-}
-
-/** Message sent by the provider after a BIOS file-picker dialog. */
-interface BrowseBiosResultMsg {
-  command: 'browseBiosResult';
-  filePath: string;
-  biosOptions?: EmuOption[];
-}
-
-/** Message sent by the provider after an emulator file-picker dialog. */
-interface BrowseEmulatorResultMsg {
-  command: 'browseEmulatorResult';
-  filePath: string;
-  emulators?: EmuOption[];
-}
-
 /** Message sent by the provider with initial panel data (options, existing snapshots). */
 interface InitMsg {
   type: 'init';
-  emulators: EmuOption[];
-  biosOptions: EmuOption[];
-  gameOptions: EmuOption[];
+  launch?: LaunchSummary;
   iconUri?: string;
   snapshots: SnapshotEntry[];
-  connectedEmulatorPath?: string;
   selectedGameName?: string;
   isConnected?: boolean;
   isPaused?: boolean;
-  isPcsx2?: boolean;
-  selectedEmulator?: string;
-  selectedBios?: string;
-  selectedGame?: string;
+  gameRunning?: boolean;
 }
 
-interface Pcsx2ModeChangedMsg {
-  command: 'pcsx2ModeChanged';
-  isPcsx2: boolean;
+interface GameRunningChangedMsg {
+  command: 'gameRunningChanged';
+  gameRunning: boolean;
 }
 
 /** Rich metadata for the currently loaded game (Loaded Game card). */
@@ -161,16 +134,17 @@ interface OrchestrationsResultMsg {
 export class DisasmPanelComponent implements OnInit, AfterViewInit, OnDestroy {
   isConnected = false;
   isPaused = false;
-  isPcsx2 = false;
+  /** A game runs in Ps2Emulator, connected. */
+  gameRunning = false;
   /** Mirrors the provider-side followAiEnabled state for the status bar. */
   followAiEnabled = false;
-  emulators: EmuOption[] = [];
-  biosOptions: EmuOption[] = [];
-  gameOptions: EmuOption[] = [];
   snapshots: SnapshotEntry[] = [];
-  selectedEmulator = '';
-  selectedBios = '';
-  selectedGame = '';
+  /** The launch settings (codedesigner.ps2Emulator.*) the Connection section shows. */
+  launch: LaunchSummary = { files: [], options: '', problem: '' };
+  /** The disc image set in the launch settings (the Recompile tab's game). */
+  get selectedGame(): string {
+    return this.launch.files.find(f => f.key === 'disc')?.value ?? '';
+  }
   activeTab: 'settings' | 'cheats' | 'recompile' = 'settings';
 
   /** Cheats tab source (CDS: raw codes + assembly), owned here so it survives tab switches. Persisted via localStorage. */
@@ -221,13 +195,12 @@ export class DisasmPanelComponent implements OnInit, AfterViewInit, OnDestroy {
       this.bridge.on<ConnectionStatusMsg>('connectionStatus').subscribe(msg => {
         this.isConnected = msg.connected;
         this.isPaused = false;
-        if (!msg.connected) { this.isPcsx2 = false; }
         // Reload memories when the socket connects (in case the first load failed while disconnected)
         if (msg.connected) { this.settingsTab?.load(); }
         this.requestEmulatorProcessStatus();
       }),
-      this.bridge.on<Pcsx2ModeChangedMsg>('pcsx2ModeChanged').subscribe(msg => {
-        this.isPcsx2 = msg.isPcsx2;
+      this.bridge.on<GameRunningChangedMsg>('gameRunningChanged').subscribe(msg => {
+        this.gameRunning = msg.gameRunning;
       }),
       this.bridge.on<PausedMsg>('paused').subscribe(msg => {
         this.isPaused = msg.paused;
@@ -237,41 +210,16 @@ export class DisasmPanelComponent implements OnInit, AfterViewInit, OnDestroy {
         if (msg.gameName !== undefined) { this.currentGameName = msg.gameName; }
       }),
       this.bridge.on<InitMsg>('init').subscribe(msg => {
-        if (msg.emulators?.length)   { this.emulators   = msg.emulators;   }
-        if (msg.biosOptions?.length) { this.biosOptions  = msg.biosOptions; }
-        if (msg.gameOptions?.length) { this.gameOptions  = msg.gameOptions; }
+        if (msg.launch)              { this.launch       = msg.launch;      }
         if (msg.iconUri)             { this.panelIconUri = msg.iconUri;     }
         // Always sync snapshot list (may be empty array to clear old entries)
         if (msg.snapshots !== undefined)         { this.snapshots       = msg.snapshots;       }
-        if (msg.connectedEmulatorPath)           { this.selectedEmulator = msg.connectedEmulatorPath; }
-        // Restore saved dropdown selections from settings.json
-        if (msg.selectedEmulator !== undefined)  { this.selectedEmulator = msg.selectedEmulator; }
-        if (msg.selectedBios     !== undefined)  { this.selectedBios     = msg.selectedBios;     }
-        if (msg.selectedGame     !== undefined)  { this.selectedGame     = msg.selectedGame;     }
         if (msg.selectedGameName !== undefined)  { this.currentGameName  = msg.selectedGameName; }
         // Restore connection/pause state so the UI is correct if the sidebar
         // opens after auto-connect has already succeeded.
         if (msg.isConnected !== undefined) { this.isConnected = msg.isConnected; }
         if (msg.isPaused    !== undefined) { this.isPaused    = msg.isPaused;    }
-        if (msg.isPcsx2     !== undefined) { this.isPcsx2     = msg.isPcsx2;     }
-      }),
-      this.bridge.on<BrowseGameResultMsg>('browseGameResult').subscribe(msg => {
-        if (msg.filePath) {
-          if (msg.gameOptions) { this.gameOptions = msg.gameOptions; }
-          this.onSelectedGameChange(msg.filePath);
-        }
-      }),
-      this.bridge.on<BrowseBiosResultMsg>('browseBiosResult').subscribe(msg => {
-        if (msg.filePath) {
-          if (msg.biosOptions) { this.biosOptions = msg.biosOptions; }
-          this.onSelectedBiosChange(msg.filePath);
-        }
-      }),
-      this.bridge.on<BrowseEmulatorResultMsg>('browseEmulatorResult').subscribe(msg => {
-        if (msg.filePath) {
-          if (msg.emulators) { this.emulators = msg.emulators; }
-          this.onSelectedEmulatorChange(msg.filePath);
-        }
+        if (msg.gameRunning !== undefined) { this.gameRunning = msg.gameRunning; }
       }),
       // MCP Memory Manager messages from the provider
       this.bridge.on<{ command: 'mcpMemoryListResult'; entries?: McpMemoryEntry[]; error?: string }>('mcpMemoryListResult').subscribe(msg => {
@@ -413,28 +361,25 @@ export class DisasmPanelComponent implements OnInit, AfterViewInit, OnDestroy {
   // ── Settings tab handlers ────────────────────────────────────────────────
 
   connect(): void {
-    this.bridge.postMessage({
-      command: 'connect',
-      emulatorPath: this.selectedEmulator,
-      biosPath: this.selectedBios,
-      gamePath: this.selectedGame,
-    });
+    this.bridge.postMessage({ command: 'connect' });
   }
 
-  runPcsx2(): void {
-    this.bridge.postMessage({
-      command: 'runPcsx2',
-      emulatorPath: this.selectedEmulator,
-      biosPath: this.selectedBios,
-      gamePath: this.selectedGame,
-    });
+  run(): void {
+    this.bridge.postMessage({ command: 'run' });
   }
 
   killEmulatorProcess(): void {
-    this.bridge.postMessage({
-      command: 'killEmulatorProcess',
-      emulatorPath: this.selectedEmulator,
-    });
+    this.bridge.postMessage({ command: 'killEmulatorProcess' });
+  }
+
+  /** Pick a file for one launch setting (written into codedesigner.ps2Emulator.<key>). */
+  browseLaunchPath(key: LaunchSummaryFile['key']): void {
+    this.bridge.postMessage({ command: 'browseLaunchPath', key });
+  }
+
+  /** Open Settings on the launch settings. */
+  openLaunchSettings(): void {
+    this.bridge.postMessage({ command: 'openLaunchSettings' });
   }
 
   startNetwork(): void {
@@ -447,10 +392,6 @@ export class DisasmPanelComponent implements OnInit, AfterViewInit, OnDestroy {
 
   snapshot(): void {
     this.bridge.postMessage({ command: 'snapshot' });
-  }
-
-  snapshotPcsx2(): void {
-    this.bridge.postMessage({ command: 'snapshotPcsx2' });
   }
 
   openGsViewer(): void {
@@ -486,34 +427,6 @@ export class DisasmPanelComponent implements OnInit, AfterViewInit, OnDestroy {
 
   reloadSnapshot(snap: SnapshotEntry): void {
     this.bridge.postMessage({ command: 'reloadSnapshot', path: snap.path });
-  }
-
-  onSelectedEmulatorChange(path: string): void {
-    this.selectedEmulator = path;
-    this.bridge.postMessage({ command: 'emulatorChanged', emulatorPath: path });
-    this.requestEmulatorProcessStatus();
-  }
-
-  onSelectedBiosChange(path: string): void {
-    this.selectedBios = path;
-    this.bridge.postMessage({ command: 'biosChanged', biosPath: path });
-  }
-
-  onSelectedGameChange(path: string): void {
-    this.selectedGame = path;
-    this.bridge.postMessage({ command: 'gameChanged', gamePath: path });
-  }
-
-  browseEmulator(): void {
-    this.bridge.postMessage({ command: 'browseEmulator' });
-  }
-
-  browseBios(): void {
-    this.bridge.postMessage({ command: 'browseBios' });
-  }
-
-  browseGame(): void {
-    this.bridge.postMessage({ command: 'browseGame' });
   }
 
   // ── MCP Memory Manager handlers ──────────────────────────────────────────
